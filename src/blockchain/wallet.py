@@ -24,6 +24,7 @@ from src.utils.logger import get_logger
 from src.utils.validators import is_valid_ethereum_address
 from src.utils.web3_provider import get_web3
 from src.utils.config import get_settings
+from src.utils.process_lock import wallet_send_lock
 from src.data.oracles import PriceOracle, create_price_oracle
 
 logger = get_logger(__name__)
@@ -1041,8 +1042,10 @@ class WalletManager:
             latest_block = w3.eth.get_block("latest")
             base_fee = latest_block.get("baseFeePerGas", 0)
 
-            # Add priority fee (1 gwei for fast confirmation)
-            max_priority_fee = w3.to_wei(1, "gwei")
+            # Priority fee: 1 gwei unless the caller's config sets another
+            max_priority_fee = w3.to_wei(
+                str(self.config.get("priority_fee_gwei", 1)), "gwei"
+            )
             max_fee_per_gas = (base_fee * 2) + max_priority_fee  # 2x base + priority
 
             # CRITICAL SAFETY: Check gas price cap
@@ -1097,38 +1100,41 @@ class WalletManager:
             if data and data != "0x":
                 tx_params["data"] = data
 
-            # CRITICAL SAFETY: Atomic spending limit check + record
-            # This prevents race conditions where multiple transactions
-            # could exceed limits if checked separately
-            amount_usd = await self._convert_to_usd(amount, token)
-            is_allowed, reject_reason = await self.spending_limits.atomic_check_and_record(
-                amount_usd
-            )
-
-            if not is_allowed:
-                logger.error(f"❌ Spending limit check failed: {reject_reason}")
-                await self.audit_logger.log_event(
-                    AuditEventType.LIMIT_EXCEEDED,
-                    AuditSeverity.WARNING,
-                    f"Transaction rejected: {reject_reason}",
-                    metadata={
-                        "amount_usd": str(amount_usd),
-                        "from": self.address,
-                        "to": to,
-                    },
-                )
-                raise ValueError(
-                    f"Spending limit exceeded: {reject_reason}. "
-                    f"Transaction aborted before execution."
+            # One sender at a time across processes (optimizer loop, exit
+            # watcher): concurrent sends could be assigned the same nonce.
+            async with wallet_send_lock():
+                # CRITICAL SAFETY: Atomic spending limit check + record
+                # This prevents race conditions where multiple transactions
+                # could exceed limits if checked separately
+                amount_usd = await self._convert_to_usd(amount, token)
+                is_allowed, reject_reason = await self.spending_limits.atomic_check_and_record(
+                    amount_usd
                 )
 
-            logger.info(f"✅ Spending limits checked and recorded: ${amount_usd}")
+                if not is_allowed:
+                    logger.error(f"❌ Spending limit check failed: {reject_reason}")
+                    await self.audit_logger.log_event(
+                        AuditEventType.LIMIT_EXCEEDED,
+                        AuditSeverity.WARNING,
+                        f"Transaction rejected: {reject_reason}",
+                        metadata={
+                            "amount_usd": str(amount_usd),
+                            "from": self.address,
+                            "to": to,
+                        },
+                    )
+                    raise ValueError(
+                        f"Spending limit exceeded: {reject_reason}. "
+                        f"Transaction aborted before execution."
+                    )
 
-            # Send via the active wallet provider (local signing or CDP MPC).
-            # NOTE: send_transaction is synchronous per the WalletProvider ABC.
-            # Both providers sign and broadcast atomically, so the capped fee
-            # fields in tx_params are what actually reach the chain.
-            tx_hash_bytes = self.wallet_provider.send_transaction(tx_params)
+                logger.info(f"✅ Spending limits checked and recorded: ${amount_usd}")
+
+                # Send via the active wallet provider (local signing or CDP MPC).
+                # NOTE: send_transaction is synchronous per the WalletProvider ABC.
+                # Both providers sign and broadcast atomically, so the capped fee
+                # fields in tx_params are what actually reach the chain.
+                tx_hash_bytes = self.wallet_provider.send_transaction(tx_params)
 
             tx_hash = self._format_tx_hash(tx_hash_bytes)
 
