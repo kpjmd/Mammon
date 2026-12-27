@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from decimal import Decimal
 
 from eth_typing import ChecksumAddress
+from web3 import Web3
 
 from src.utils.logger import get_logger
 from src.security.audit import AuditLogger, AuditEventType, AuditSeverity
@@ -593,7 +594,8 @@ class AaveV3Protocol(BaseProtocol):
         Raises on any failed read. Unlike get_user_balance, a failure must never
         look like an empty position: the liquidity monitor would stand down.
         """
-        return await asyncio.to_thread(self._read_held_state, token, wallet)
+        checksummed = Web3.to_checksum_address(wallet)
+        return await asyncio.to_thread(self._read_held_state, token, checksummed)
 
     def _read_held_state(self, token: str, wallet: str) -> HeldVenueState:
         asset, atoken_address, decimals = self._find_reserve(token)

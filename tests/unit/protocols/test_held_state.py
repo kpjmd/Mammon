@@ -134,6 +134,12 @@ async def test_unknown_market_raises():
             await proto.read_held_state("DAI", WALLET)
 
 
+async def test_lowercase_wallet_address_is_accepted():
+    for (proto, contracts), token in ((_aave(), ATOKEN), (_moonwell(), MTOKEN)):
+        await proto.read_held_state("USDC", WALLET.lower())
+        contracts[token].functions.balanceOf.assert_called_with(WALLET)
+
+
 async def test_market_lookup_happens_once():
     proto, contracts = _aave()
     for _ in range(3):
