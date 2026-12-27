@@ -6,14 +6,18 @@ https://aave.com/
 Phase 3 Sprint 2: Read-only implementation with REAL BASE MAINNET data.
 """
 
+import asyncio
 from typing import Any, Dict, List, Optional, Tuple
 from decimal import Decimal
+
+from eth_typing import ChecksumAddress
+
 from src.utils.logger import get_logger
 from src.security.audit import AuditLogger, AuditEventType, AuditSeverity
 from src.utils.web3_provider import get_web3
 from src.utils.config import get_settings
 from src.data.oracles import create_price_oracle
-from .base import BaseProtocol, ProtocolPool
+from .base import BaseProtocol, HeldVenueState, ProtocolPool
 
 logger = get_logger(__name__)
 
@@ -143,6 +147,9 @@ class AaveV3Protocol(BaseProtocol):
             address=self.contracts["pool"],
             abi=AAVE_POOL_ABI,
         )
+
+        # token symbol -> (asset, aToken, decimals); fixed once a reserve is listed
+        self._reserves: Dict[str, Tuple[ChecksumAddress, ChecksumAddress, int]] = {}
 
         # Initialize price oracle for TVL calculations
         self._init_price_oracle(config)
@@ -579,6 +586,43 @@ class AaveV3Protocol(BaseProtocol):
         except Exception as e:
             logger.error(f"Failed to get user balance for {pool_id}: {e}")
             return Decimal("0")
+
+    async def read_held_state(self, token: str, wallet: str) -> HeldVenueState:
+        """Our position and the reserve's exit liquidity, in a few direct reads.
+
+        Raises on any failed read. Unlike get_user_balance, a failure must never
+        look like an empty position: the liquidity monitor would stand down.
+        """
+        return await asyncio.to_thread(self._read_held_state, token, wallet)
+
+    def _read_held_state(self, token: str, wallet: str) -> HeldVenueState:
+        asset, atoken_address, decimals = self._find_reserve(token)
+        pool_id = f"aave-v3-{token.lower()}"
+        atoken = self.web3.eth.contract(address=atoken_address, abi=ERC20_ABI)
+        position = Decimal(int(atoken.functions.balanceOf(wallet).call())) / 10**decimals
+        if position == 0:
+            return HeldVenueState(pool_id, position)
+        withdrawable, utilization = self._read_exit_liquidity(
+            self.web3.eth.contract(address=asset, abi=ERC20_ABI),
+            atoken_address,
+            int(atoken.functions.totalSupply().call()),
+            decimals,
+        )
+        return HeldVenueState(pool_id, position, withdrawable, utilization)
+
+    def _find_reserve(self, token: str) -> Tuple[ChecksumAddress, ChecksumAddress, int]:
+        """(asset, aToken, decimals) for a token symbol; looked up once."""
+        if token not in self._reserves:
+            for asset in self.pool_contract.functions.getReservesList().call():
+                erc20 = self.web3.eth.contract(address=asset, abi=ERC20_ABI)
+                if erc20.functions.symbol().call().upper() == token.upper():
+                    atoken = self.pool_contract.functions.getReserveData(asset).call()[8]
+                    decimals = int(erc20.functions.decimals().call())
+                    self._reserves[token] = (asset, atoken, decimals)
+                    break
+            else:
+                raise ValueError(f"No Aave V3 reserve found for {token}")
+        return self._reserves[token]
 
     async def estimate_gas(self, operation: str, params: Dict[str, Any]) -> int:
         """Estimate gas for Aave V3 operations.

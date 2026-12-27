@@ -51,6 +51,9 @@ class _FakeScheduler:
         self._stop_after = stop_after
         self.calls = 0
 
+    async def check_held_liquidity(self):
+        return False
+
     async def run_once(self):
         self.calls += 1
         if self.calls >= self._stop_after:

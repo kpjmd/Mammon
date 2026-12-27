@@ -56,6 +56,8 @@ logger = get_logger(__name__)
 # Watchdog configuration
 SCAN_CYCLE_TIMEOUT_SECONDS = 600  # 10 minutes max per scan cycle
 SCAN_CYCLE_WARNING_SECONDS = 300  # Warn if scan takes >5 minutes
+LIQUIDITY_CHECK_TIMEOUT_SECONDS = 240
+LIQUIDITY_CHECK_FAILURES_BEFORE_ALERT = 3
 
 
 class AutonomousRunner:
@@ -113,6 +115,7 @@ class AutonomousRunner:
         self.opportunities_executed = 0
         self.opportunities_skipped = 0
         self.errors: list = []
+        self._liquidity_check_failures = 0
 
     def _build_config(self) -> Dict[str, Any]:
         """Build the config dict shared by every component.
@@ -174,6 +177,11 @@ class AutonomousRunner:
                 key: getattr(self.settings, key)
                 for key in (CONFIG_PREFIX + f.name for f in fields(LiquidityPolicy))
             },
+            # Fast monitor of held venues, between cycles.
+            "liquidity_auto_exit": self.settings.liquidity_auto_exit,
+            "liquidity_monitor_interval_seconds": self.settings.liquidity_monitor_interval_seconds,
+            "liquidity_exit_min_usd": self.settings.liquidity_exit_min_usd,
+            "liquidity_exit_max_tx_per_day": self.settings.liquidity_exit_max_tx_per_day,
             # BitQuery integration settings (Phase 4 Sprint 4)
             "aerodrome_use_bitquery": self.settings.aerodrome_use_bitquery,
             "bitquery_api_key": self.settings.bitquery_api_key,
@@ -406,6 +414,7 @@ class AutonomousRunner:
 
         try:
             while self.running and datetime.now(UTC) < self.end_time:
+                await self._check_held_liquidity()
                 await self._run_scan_cycle()
 
                 # Check if we should continue
@@ -470,6 +479,10 @@ class AutonomousRunner:
                             extra={"phase": "sleep"},
                         )
 
+                    await self._check_held_liquidity()
+                    if datetime.now(UTC) >= next_scan:
+                        break  # the checks took time; keep to the scan schedule
+
                 # Check for sleep anomalies
                 sleep_end = datetime.now(UTC)
                 actual_sleep = (sleep_end - sleep_start).total_seconds()
@@ -495,6 +508,28 @@ class AutonomousRunner:
 
         # Generate summary
         return await self._generate_summary(initial_value_usd)
+
+    async def _check_held_liquidity(self) -> None:
+        """Run the scheduler's liquidity check if one is due; never raises.
+
+        Runs in this loop, not a task of its own, so an exit can never overlap
+        a rebalance.
+        """
+        try:
+            ran = await asyncio.wait_for(
+                self.scheduler.check_held_liquidity(), timeout=LIQUIDITY_CHECK_TIMEOUT_SECONDS
+            )
+            if ran:
+                self._liquidity_check_failures = 0
+        except Exception as e:
+            self._liquidity_check_failures += 1
+            logger.error(f"Liquidity check failed: {type(e).__name__}: {e}")
+            if self._liquidity_check_failures == LIQUIDITY_CHECK_FAILURES_BEFORE_ALERT:
+                await get_alert_manager().critical(
+                    "Liquidity monitor is failing",
+                    f"{self._liquidity_check_failures} failed checks in a row. "
+                    f"Latest: {type(e).__name__}",
+                )
 
     async def _run_scan_cycle(self) -> None:
         """Run a single scan cycle with watchdog protection."""

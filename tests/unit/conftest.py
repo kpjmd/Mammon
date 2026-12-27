@@ -105,3 +105,13 @@ def _hermetic_liquidity_alert_state(tmp_path, monkeypatch):
     monkeypatch.setattr(
         liquidity_alerts, "DEFAULT_STATE_FILE", str(tmp_path / "liquidity_alerts.json")
     )
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_liquidity_monitor_state(tmp_path, monkeypatch):
+    """Keep the liquidity monitor's exit quota and alert memory out of data/."""
+    import src.agents.liquidity_monitor as liquidity_monitor
+
+    monkeypatch.setattr(
+        liquidity_monitor, "DEFAULT_STATE_FILE", str(tmp_path / "liquidity_monitor.json")
+    )

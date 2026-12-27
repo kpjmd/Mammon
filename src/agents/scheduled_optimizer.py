@@ -15,11 +15,14 @@ from datetime import datetime, UTC, timedelta
 from decimal import Decimal
 import asyncio
 
+from src.agents.liquidity_monitor import HeldCheck, LiquidityMonitor, MonitorConfig
 from src.agents.yield_scanner import YieldScannerAgent, YieldOpportunity
 from src.agents.optimizer import OptimizerAgent
 from src.agents.risk_assessor import RiskAssessorAgent
 from src.strategies.base_strategy import RebalanceRecommendation
 from src.strategies.liquidity_policy import (
+    LiquidityPolicy,
+    LiquidityVerdict,
     VenueLiquidity,
     Withdrawability,
     classify_withdrawability,
@@ -39,6 +42,9 @@ from src.utils.alerts import get_alert_manager
 from src.utils.liquidity_alerts import HeldLiquidityAlertStore
 
 logger = get_logger(__name__)
+
+# How often a still-unresolved exit problem is worth another alert.
+EXIT_ALERT_REPEAT_SECONDS = 6 * 3600.0
 
 
 class SchedulerStatus:
@@ -181,6 +187,9 @@ class ScheduledOptimizer:
         self._alerts = get_alert_manager()
         self._held_liquidity_alerts = HeldLiquidityAlertStore(
             config.get("liquidity_alert_state_file")
+        )
+        self._liquidity_monitor = LiquidityMonitor(
+            MonitorConfig.from_config(config), LiquidityPolicy.from_config(config)
         )
         # Set when this cycle's Morpho emergency exit actually sent funds to
         # the wallet; reset at the start of every cycle.
@@ -396,26 +405,7 @@ class ScheduledOptimizer:
                 return self._cycle_succeeded(executions)
 
             if not recommendations:
-                # Check if we have idle capital to deploy
-                idle_capital = await self._get_idle_capital()
-
-                if idle_capital:
-                    logger.info("💰 No positions to rebalance, but found idle capital")
-                    self.status.total_opportunities_found += len(idle_capital)
-
-                    deployment_executions = await self._deploy_idle_capital(
-                        idle_capital,
-                        held_usd=sum(current_positions.values(), Decimal("0")),
-                    )
-                    executions.extend(deployment_executions)
-                elif current_positions:
-                    logger.info(
-                        f"No rebalance recommended for {len(current_positions)} "
-                        f"position(s) and no idle capital - holding"
-                    )
-                else:
-                    logger.info("No positions and no idle capital - nothing to do")
-
+                executions.extend(await self._deploy_idle_if_any(current_positions))
                 return self._cycle_succeeded(executions)
 
             logger.info(f"Found {len(recommendations)} potential opportunities")
@@ -435,6 +425,27 @@ class ScheduledOptimizer:
                     if rec.current_apy is not None
                     else None
                 )
+
+                # A venue that cannot pay the withdrawal cannot fund the move.
+                source_cash = self._venue_liquidity(
+                    rec.from_protocol or "", opportunities
+                ).withdrawable_usd
+                if rec.from_protocol and source_cash is not None and source_cash < rec.amount:
+                    reason = (
+                        f"{rec.from_protocol} can only pay out ${source_cash:,.2f} "
+                        f"of ${rec.amount:,.2f}"
+                    )
+                    logger.info(f"Skipping recommendation: {reason}")
+                    self.status.total_opportunities_skipped += 1
+                    await self._record_decision(
+                        decision_type="rebalance",
+                        rationale=reason,
+                        from_protocol=rec.from_protocol,
+                        to_protocol=rec.to_protocol,
+                        approved=-1,
+                        expected_apy_improvement=apy_improvement,
+                    )
+                    continue
 
                 # Check profitability
                 logger.info(f"🔍 SCAN STEP 5.{i}a: Checking profitability...")
@@ -540,6 +551,11 @@ class ScheduledOptimizer:
                     logger.error(f"Error executing rebalance: {e}", exc_info=True)
                     self.status.total_opportunities_skipped += 1
 
+            # A recommendation that never gets past the gates (say, out of a
+            # frozen venue) must not keep idle USDC out of work cycle after cycle.
+            if not executions and not self._emergency_exit_sent:
+                executions.extend(await self._deploy_idle_if_any(current_positions))
+
             logger.info("=" * 80)
             logger.info(f"Cycle complete: {len(executions)} rebalances executed")
             logger.info("=" * 80)
@@ -568,6 +584,26 @@ class ScheduledOptimizer:
                 await self._safe_alert("error", "Optimization cycle failed", str(e))
             self._write_cycle_heartbeat(last_cycle_ok=False)
             raise
+
+    async def _deploy_idle_if_any(
+        self, current_positions: Dict[str, Decimal]
+    ) -> List[RebalanceExecution]:
+        """Deploy idle wallet capital, if there is any."""
+        idle_capital = await self._get_idle_capital()
+        if idle_capital:
+            logger.info("💰 No rebalance this cycle, but found idle capital")
+            self.status.total_opportunities_found += len(idle_capital)
+            return await self._deploy_idle_capital(
+                idle_capital, held_usd=sum(current_positions.values(), Decimal("0"))
+            )
+        if current_positions:
+            logger.info(
+                f"No rebalance recommended for {len(current_positions)} "
+                f"position(s) and no idle capital - holding"
+            )
+        else:
+            logger.info("No positions and no idle capital - nothing to do")
+        return []
 
     async def _get_current_positions(self) -> Dict[str, Decimal]:
         """Get current protocol positions.
@@ -1397,6 +1433,188 @@ class ScheduledOptimizer:
         )
         await self._safe_alert("critical", title, message)
 
+    # -- Liquidity monitor (runs between cycles) -----------------------------
+    async def check_held_liquidity(self) -> bool:
+        """Check held venues' exit liquidity; withdraw on an exit verdict.
+
+        Called by the runner every few seconds and before each cycle; does
+        nothing until an interval has passed. Never overlaps a cycle, because
+        the runner awaits both in turn. An exit goes to our own wallet and is
+        not a rebalance: the profit gates and the daily rebalance cap do not
+        apply, but the monitor's own daily quota, the circuit breaker, dry run
+        and the wallet's gas-price cap do. The next cycle redeploys the funds.
+
+        Returns:
+            True if a check ran, False if none was due.
+        """
+        if not self._liquidity_monitor.begin_if_due():
+            return False
+        wallet = self.wallet_manager.address
+        if not wallet:
+            raise ValueError("no active wallet address")
+        token = self.target_token
+        checks = await self._liquidity_monitor.check(
+            getattr(self.yield_scanner, "protocols", None) or [],
+            token,
+            wallet,
+            await self._monitor_price(token),
+        )
+        for check in checks:
+            logger.info(
+                f"💧 {check.protocol}: holding ${check.position_usd:.2f}, "
+                f"{check.assessment.verdict.value} "
+                f"(cash ${check.liquidity.withdrawable_usd or 0:,.0f}, "
+                f"utilization {check.liquidity.utilization or 0:.1%})"
+            )
+            await self._act_on_held_check(check, token)
+        await self._alert_unreadable_venues()
+        return True
+
+    async def _monitor_price(self, token: str) -> Decimal:
+        try:
+            return Decimal(str(await self.yield_scanner.price_oracle.get_price(token)))
+        except Exception as e:
+            if token.upper() != "USDC":
+                raise
+            # Compared with $M-scale floors, so USDC ~ $1 is close enough.
+            logger.warning(f"Liquidity monitor: price read failed ({e}); using $1")
+            return Decimal("1")
+
+    async def _act_on_held_check(self, check: HeldCheck, token: str) -> None:
+        verdict, reason = check.assessment.verdict, check.assessment.reason
+        news = self._liquidity_monitor.state.is_news
+        if verdict is LiquidityVerdict.WARN and news(f"{check.protocol}:warn"):
+            await self._safe_alert(
+                "warn",
+                f"{check.protocol} liquidity is tightening",
+                f"Holding ${check.position_usd:.2f}: {reason}. No new deposits there; "
+                f"nothing is withdrawn at this level.",
+            )
+        if verdict is not LiquidityVerdict.EXIT:
+            return
+        minimum = min(self._liquidity_monitor.config.min_exit_usd, check.position_usd)
+        if check.withdrawable_usd < minimum:
+            # Nothing worth sending for. Shares its dedupe with the cycle's alert.
+            if self._held_liquidity_alerts.observe(check.protocol, Withdrawability.SHORT):
+                await self._send_held_liquidity_alert(
+                    check.protocol, check.position_usd, check.liquidity, Withdrawability.SHORT
+                )
+            return
+        if self.dry_run_mode:
+            logger.warning(f"[DRY RUN] Would exit {check.protocol}: {reason}")
+            return
+        blocker = self._liquidity_exit_blocker()
+        if blocker is None:
+            await self._exit_illiquid_venue(check, token)
+        elif news(f"{check.protocol}:blocked", EXIT_ALERT_REPEAT_SECONDS):
+            logger.critical(f"🚨 {check.protocol} should be exited ({reason}), but {blocker}")
+            await self._safe_alert(
+                "critical",
+                f"Withdraw from {check.protocol} now",
+                f"{reason}. ${check.withdrawable_usd:.2f} of your ${check.position_usd:.2f} can "
+                f"still leave, but nothing was sent: {blocker}.",
+            )
+
+    def _liquidity_exit_blocker(self) -> Optional[str]:
+        """Why an automatic exit may not be sent, or None if it may."""
+        monitor = self._liquidity_monitor
+        if not monitor.config.auto_exit:
+            return "automatic exits are off (LIQUIDITY_AUTO_EXIT)"
+        if self.breaker.is_tripped():
+            return "the circuit breaker is tripped"
+        if not monitor.exit_quota_left():
+            return (
+                f"the limit of {monitor.config.max_exit_tx_per_day} automatic exits "
+                f"in 24 hours is used up"
+            )
+        return None
+
+    async def _exit_illiquid_venue(self, check: HeldCheck, token: str) -> None:
+        """Withdraw what the venue can pay, then record, alert and reconcile."""
+        monitor = self._liquidity_monitor
+        logger.critical(
+            f"🚨 Exiting {check.protocol} (${check.position_usd:.2f}): {check.assessment.reason}"
+        )
+        result: Dict[str, Any]
+        try:
+            result = await self.rebalance_executor.protocol_executor.exit_position(
+                check.protocol, token, monitor.config.min_exit_usd
+            )
+        except Exception as e:  # noqa: BLE001 - alert; the next check retries
+            logger.error(f"Exit from {check.protocol} failed: {e}", exc_info=True)
+            result = {"success": False, "error": f"{type(e).__name__}: {e}"}
+        if result.get("dry_run"):
+            logger.warning(f"[DRY RUN] Would withdraw {result['amount_out']} {token}")
+            return
+        if result.get("tx_hash"):
+            monitor.state.record_exit()
+        await self._report_liquidity_exit(check, token, result)
+        if result.get("tx_hash"):
+            pool = YieldOpportunity(
+                protocol=check.protocol,
+                pool_id=check.state.pool_id,
+                pool_name=check.protocol,
+                apy=Decimal("0"),
+                tvl=Decimal("0"),
+                tokens=[token],
+            )
+            await self.reconcile_positions([check.protocol], opportunities=[pool])
+
+    async def _report_liquidity_exit(
+        self, check: HeldCheck, token: str, result: Dict[str, Any]
+    ) -> None:
+        """Decision + transaction rows, audit event and alert for one attempt."""
+        tx_hash, out = result.get("tx_hash"), result.get("amount_out", Decimal("0"))
+        if result.get("success"):
+            title = f"Left {check.protocol}: {out:.2f} {token} is in your wallet"
+            summary = f"withdrew {out} {token} (tx {tx_hash})"
+            if result["remaining"] > 0:
+                title = f"Withdrew {out:.2f} {token} from {check.protocol}, not all of it"
+                summary += f"; {result['remaining']:.2f} {token} is still there"
+        else:
+            title = f"Automatic exit from {check.protocol} failed"
+            summary = f"{result.get('error', 'unknown error')} (tx {tx_hash or 'none confirmed'})"
+        summary = f"{check.assessment.reason}: {summary}"
+        await self.audit_logger.log_event(
+            event_type=AuditEventType.RISK_ALERT,
+            severity=AuditSeverity.CRITICAL,
+            message=f"Liquidity exit from {check.protocol}: {summary}",
+            metadata={"protocol": check.protocol, "tx_hash": tx_hash, "amount_out": str(out)},
+        )
+        if tx_hash:
+            await self._record_emergency_tx(
+                token, out, result, from_protocol=check.protocol, operation="liquidity_exit"
+            )
+            await self._record_decision(
+                decision_type="liquidity_exit",
+                rationale=summary,
+                from_protocol=check.protocol,
+                to_protocol=None,
+                approved=1,
+            )
+        if result.get("success"):
+            message = f"{summary}. The next cycle puts it to work in a venue that passes the gates."
+            await self._safe_alert("critical", title, message)
+        elif self._liquidity_monitor.state.is_news(
+            f"{check.protocol}:failed", EXIT_ALERT_REPEAT_SECONDS
+        ):
+            await self._safe_alert("critical", title, f"{summary}. The next check retries.")
+
+    async def _alert_unreadable_venues(self) -> None:
+        """Alert when a venue we hold has been unreadable for several checks."""
+        unreadable = self._liquidity_monitor.persistently_unreadable()
+        if not unreadable:
+            return
+        held = await self._get_current_positions()
+        for name in unreadable:
+            if name in held and self._liquidity_monitor.state.is_news(f"{name}:unreadable"):
+                await self._safe_alert(
+                    "critical",
+                    f"Cannot check {name} liquidity",
+                    f"Holding ${held[name]:.2f}, but the last checks all failed, so a "
+                    f"withdrawal would not be triggered. Checks continue.",
+                )
+
     async def _emergency_exit_tripped_vaults(self) -> None:
         """Auto-exit vaults latched by the share-price (bad-debt) tripwire.
 
@@ -1531,16 +1749,23 @@ class ScheduledOptimizer:
         if new_outcome:
             await self._safe_alert("critical", "Morpho vault emergency exit", f"{spec.label}: {summary}")
 
-    async def _record_emergency_tx(self, token: str, amount: Decimal, result: Dict[str, Any]) -> None:
+    async def _record_emergency_tx(
+        self,
+        token: str,
+        amount: Decimal,
+        result: Dict[str, Any],
+        from_protocol: str = "Morpho",
+        operation: str = "emergency_exit",
+    ) -> None:
         if self.database is None:
             return
         try:
             async with self.database.get_session() as session:
                 BaseRepository(session, Transaction).create(
                     tx_hash=result["tx_hash"],
-                    from_protocol="Morpho",
+                    from_protocol=from_protocol,
                     to_protocol=None,
-                    operation="emergency_exit",
+                    operation=operation,
                     token=token,
                     amount=amount,
                     gas_used=result.get("gas_used"),
