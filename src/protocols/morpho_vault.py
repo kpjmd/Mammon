@@ -38,7 +38,7 @@ from src.utils.config import get_settings
 from src.utils.logger import get_logger
 from src.utils.web3_provider import get_web3
 
-from .base import BaseProtocol, ProtocolPool
+from .base import BaseProtocol, HeldVenueState, ProtocolPool
 from .morpho_vault_guard import VaultGuardError as VaultGuardError  # re-export
 from .morpho_vault_guard import GuardStateUnreadable, VaultGuardStore
 
@@ -378,6 +378,36 @@ def read_vault_state(w3: Web3, spec: VaultSpec, snapshot: VaultSnapshot) -> Vaul
     return state
 
 
+def read_vault_liquidity(w3: Web3, spec: VaultSpec) -> VaultState:
+    """The vault's total assets and withdrawable liquidity, nothing else.
+
+    Skips the governance guard (an exit must work whoever curates the vault) and
+    the rate reads, so `net_apr` and the snapshot's other fields are meaningless.
+    """
+    vault = w3.eth.contract(address=Web3.to_checksum_address(spec.address), abi=METAMORPHO_ABI)
+    morpho = w3.eth.contract(address=Web3.to_checksum_address(spec.morpho), abi=MORPHO_BLUE_ABI)
+    vault_address = Web3.to_checksum_address(spec.address)
+    total_assets = int(vault.functions.totalAssets().call())
+    state = VaultState(VaultSnapshot(fee_wad=0, timelock=0, total_assets=total_assets, share_price=0))
+    for i in range(int(vault.functions.withdrawQueueLength().call())):
+        market_id = vault.functions.withdrawQueue(i).call()
+        supply_shares = morpho.functions.position(market_id, vault_address).call()[0]
+        if supply_shares == 0:
+            continue
+        market = morpho.functions.market(market_id).call()
+        assets = to_assets_down(supply_shares, market[0], market[1])
+        state.allocations.append(
+            MarketAllocation(
+                market_id="0x" + bytes(market_id).hex(),
+                collateral="",
+                vault_assets=assets,
+                available_liquidity=min(assets, max(market[0] - market[2], 0)),
+                supply_apr=Decimal("0"),
+            )
+        )
+    return state
+
+
 @dataclass
 class LatchedVault:
     """A vault whose guard is latched, plus what the wallet still holds there.
@@ -605,6 +635,22 @@ class MorphoVaultProtocol(BaseProtocol):
         if shares == 0:
             return 0
         return int(vault.functions.convertToAssets(shares).call())
+
+    async def read_held_state(self, token: str, wallet: str) -> HeldVenueState:
+        """Our position and the vault's exit liquidity. Raises on any failed read."""
+        spec = self.vaults[token]
+        if self.use_mock_data:
+            return HeldVenueState(spec.pool_id, Decimal("0"))
+        position = await self.get_user_balance(spec.pool_id, wallet)
+        if position == 0:
+            return HeldVenueState(spec.pool_id, position)
+        state = await asyncio.to_thread(read_vault_liquidity, self._require_web3(), spec)
+        return HeldVenueState(
+            pool_id=spec.pool_id,
+            position=position,
+            withdrawable=Decimal(state.liquidity) / 10**spec.asset_decimals,
+            utilization=state.utilization,
+        )
 
     async def deposit(self, pool_id: str, token: str, amount: Decimal) -> str:
         """Execution lives in ProtocolActionExecutor; this class is read-only."""

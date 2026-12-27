@@ -8,11 +8,13 @@ allowlisted MetaMorpho (ERC-4626) vault from src/protocols/morpho_vault.py.
 """
 
 import asyncio
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 from decimal import Decimal
+from eth_typing import ChecksumAddress, HexStr
 from web3 import Web3
 from web3.logs import DISCARD
 from src.blockchain.wallet import WalletManager
+from src.protocols.aave import AAVE_POOL_ABI
 from src.protocols.morpho_vault import (
     DEFAULT_MAX_FEE,
     DEFAULT_MIN_TIMELOCK_SECONDS,
@@ -81,7 +83,21 @@ AAVE_V3_POOL_TRANSACTION_ABI = [
         "stateMutability": "nonpayable",
         "type": "function",
     },
+    {
+        "anonymous": False,
+        "inputs": [
+            {"indexed": True, "internalType": "address", "name": "reserve", "type": "address"},
+            {"indexed": True, "internalType": "address", "name": "user", "type": "address"},
+            {"indexed": True, "internalType": "address", "name": "to", "type": "address"},
+            {"indexed": False, "internalType": "uint256", "name": "amount", "type": "uint256"},
+        ],
+        "name": "Withdraw",
+        "type": "event",
+    },
 ]
+
+# Aave's "withdraw my whole balance" amount: leaves no accrued-interest dust.
+AAVE_WITHDRAW_ALL = 2**256 - 1
 
 # Moonwell mToken ABI (Compound V2 style)
 MOONWELL_MTOKEN_ABI = [
@@ -172,6 +188,7 @@ _MTOKEN_EVENTS = {
 # Interest accrues between reading the position and the redeem executing, so a
 # full redeem needs slightly more cash than the position read a moment ago.
 MTOKEN_FULL_REDEEM_CASH_MARGIN = Decimal("1.0001")
+AAVE_FULL_EXIT_CASH_MARGIN = Decimal("1.0001")
 
 # ERC20 ABI for approve and balance checks
 ERC20_ABI = [
@@ -424,6 +441,152 @@ class ProtocolActionExecutor:
                 f"Transaction execution not yet supported for {protocol_name}. "
                 f"Supported protocols: Aave V3, Moonwell, Morpho"
             )
+
+    async def exit_position(
+        self, protocol_name: str, token: str, min_amount: Decimal
+    ) -> Dict[str, Any]:
+        """Withdraw our whole position to our wallet, or as much as can leave now.
+
+        For leaving a venue that is running dry, so a partial withdrawal beats
+        none. Sends nothing (success=False, no tx_hash) when less than
+        `min_amount` can leave, unless that is the entire position. Results
+        carry `position`, `amount_out` and `remaining`.
+        """
+        if protocol_name == "Aave V3":
+            return await self._exit_aave_v3(token, min_amount)
+        if protocol_name == "Moonwell":
+            return await self.redeem_available_moonwell(token, min_amount)
+        if protocol_name == "Morpho":
+            return await self._exit_morpho_vault(token, min_amount)
+        raise NotImplementedError(f"No exit path for {protocol_name}")
+
+    def _plan_aave_exit(
+        self, pool: ChecksumAddress, asset: ChecksumAddress, wallet_address: str, min_amount: Decimal
+    ) -> Tuple[Dict[str, Any], int, Decimal]:
+        """Read chain state and size the withdrawal.
+
+        Returns (state for the result, raw amount to request, token scale). The
+        amount is 0 when nothing should be sent, or AAVE_WITHDRAW_ALL.
+        """
+        reader = self.w3.eth.contract(address=pool, abi=AAVE_POOL_ABI)
+        atoken_address = reader.functions.getReserveData(asset).call()[8]
+        atoken = self.w3.eth.contract(address=atoken_address, abi=ERC20_ABI)
+        underlying = self.w3.eth.contract(address=asset, abi=ERC20_ABI)
+        scale = Decimal(10 ** underlying.functions.decimals().call())
+        position_raw = int(atoken.functions.balanceOf(wallet_address).call())
+        cash_raw = int(underlying.functions.balanceOf(atoken_address).call())
+        position = Decimal(position_raw) / scale
+        state = {
+            "protocol": "Aave V3",
+            "action": "withdraw",
+            "position": position,
+            "amount_out": Decimal(0),
+            "remaining": position,
+        }
+        if position_raw > 0 and cash_raw >= position_raw * AAVE_FULL_EXIT_CASH_MARGIN:
+            return state, AAVE_WITHDRAW_ALL, scale
+        out_raw = min(position_raw, cash_raw)
+        return state, (out_raw if Decimal(out_raw) / scale >= min_amount else 0), scale
+
+    async def _exit_aave_v3(self, token: str, min_amount: Decimal) -> Dict[str, Any]:
+        """Withdraw min(position, reserve cash) from Aave V3."""
+        if not self.aave_pool or not self.aave_pool_address:
+            raise ValueError(f"Aave V3 Pool not configured for {self.network}")
+        pool = Web3.to_checksum_address(self.aave_pool_address)
+        asset = Web3.to_checksum_address(self._get_token_address(token))
+        wallet_address = await self.wallet.get_address()
+        state, request_raw, scale = self._plan_aave_exit(
+            pool, asset, wallet_address, min_amount
+        )
+        if request_raw == 0:
+            error = "no position, or not enough cash in the reserve"
+            return {"success": False, "error": error, **state}
+
+        args = [asset, request_raw, wallet_address]
+        # Raises if it would revert (paused reserve, cash gone meanwhile).
+        expected_raw = int(self.aave_pool.functions.withdraw(*args).call({"from": wallet_address}))
+        if self.dry_run_mode:
+            out = Decimal(expected_raw) / scale
+            logger.info(f"[DRY RUN] Would withdraw {out} {token} from Aave V3")
+            return {
+                **state,
+                "success": True,
+                "tx_hash": f"0xdryrun_exit_aave_{token}",
+                "dry_run": True,
+                "amount_out": out,
+                "remaining": max(state["position"] - out, Decimal(0)),
+            }
+
+        tx_hash = await self.wallet.send_transaction(
+            to=pool,
+            data=self.aave_pool.encode_abi("withdraw", args=args),
+            value=Decimal("0"),
+        )
+        receipt = self.w3.eth.wait_for_transaction_receipt(HexStr(tx_hash))
+        out = Decimal(self._aave_withdrawn(receipt, pool, asset, wallet_address)) / scale
+        return await self._aave_exit_result(state, token, tx_hash, receipt, out)
+
+    async def _aave_exit_result(
+        self, state: Dict[str, Any], token: str, tx_hash: str, receipt: Any, out: Decimal
+    ) -> Dict[str, Any]:
+        """Success means the pool paid our wallet, not just receipt status 1."""
+        success = receipt["status"] == 1 and out > 0
+        result = {
+            **state,
+            "success": success,
+            "tx_hash": tx_hash,
+            "gas_used": receipt["gasUsed"],
+            "gas_cost_wei": self._receipt_cost_wei(receipt),
+            "block_number": receipt["blockNumber"],
+        }
+        if success:
+            result["amount_out"] = out
+            result["remaining"] = max(state["position"] - out, Decimal(0))
+        else:
+            result["error"] = f"Aave V3 withdraw failed (receipt status {receipt['status']})"
+        await self.audit_logger.log_event(
+            AuditEventType.TRANSACTION_SUBMITTED,
+            AuditSeverity.INFO if success else AuditSeverity.ERROR,
+            f"Aave V3 exit {result['amount_out']} {token}",
+            metadata={
+                "protocol": "Aave V3",
+                "token": token,
+                "amount": str(result["amount_out"]),
+                "tx_hash": tx_hash,
+                "success": success,
+            },
+        )
+        return result
+
+    def _aave_withdrawn(self, receipt: Any, pool: str, asset: str, wallet_address: str) -> int:
+        """Underlying the pool paid to our wallet in this receipt (0 if none)."""
+        contract: Any = self.aave_pool
+        amounts: List[int] = [
+            int(e["args"]["amount"])
+            for e in contract.events.Withdraw().process_receipt(receipt, errors=DISCARD)
+            if e["address"].lower() == pool.lower()
+            and e["args"]["reserve"].lower() == asset.lower()
+            and e["args"]["to"].lower() == wallet_address.lower()
+        ]
+        return sum(amounts)
+
+    async def _exit_morpho_vault(self, token: str, min_amount: Decimal) -> Dict[str, Any]:
+        """Withdraw min(position, vault liquidity) from the Morpho vault."""
+        spec, vault = self._morpho_vault(token)
+        wallet_address = await self.wallet.get_address()
+        scale = Decimal(10**spec.asset_decimals)
+        shares = vault.functions.balanceOf(wallet_address).call()
+        position = Decimal(vault.functions.previewRedeem(shares).call()) / scale
+        state = {"position": position, "amount_out": Decimal(0), "remaining": position}
+        if position == 0:
+            return {"success": False, "error": f"no {spec.label} position", **state}
+        available = Decimal(vault.functions.maxWithdraw(wallet_address).call()) / scale
+        if available < min(min_amount, position):
+            return {"success": False, "error": "not enough liquidity in the vault", **state}
+        result = await self._withdraw_morpho_vault(token, position, emergency=True)
+        if not result["success"]:  # reverted: nothing left the vault
+            result = {**result, "amount_out": Decimal(0), "remaining": position}
+        return {**result, "position": position}
 
     async def execute_deposit(
         self,

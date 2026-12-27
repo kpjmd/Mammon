@@ -454,6 +454,29 @@ class Settings(BaseSettings):
         description="Consecutive high-utilization checks needed for an exit verdict",
         ge=1,
     )
+    # Fast monitor of the venues we hold (src/agents/liquidity_monitor.py). It
+    # always checks and alerts; it only withdraws when auto exit is switched on.
+    liquidity_auto_exit: bool = Field(
+        default=False,
+        description="Withdraw automatically when a held venue gets an exit verdict",
+    )
+    liquidity_monitor_interval_seconds: int = Field(
+        default=300,
+        description="Seconds between checks of held venues",
+        ge=60,
+        le=3600,
+    )
+    liquidity_exit_min_usd: Decimal = Field(
+        default=Decimal("5"),
+        description="Smallest withdrawal worth its gas (USD)",
+        gt=0,
+    )
+    liquidity_exit_max_tx_per_day: int = Field(
+        default=6,
+        description="Most automatic exit transactions in any 24 hours",
+        ge=1,
+        le=50,
+    )
 
     # Aerodrome BitQuery Integration (Phase 4 Sprint 4)
     aerodrome_use_bitquery: bool = Field(

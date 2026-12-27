@@ -5,8 +5,23 @@ must implement, ensuring consistent interaction patterns across protocols.
 """
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 from decimal import Decimal
+
+
+@dataclass(frozen=True)
+class HeldVenueState:
+    """Our position in a lending venue and what the venue could pay out now.
+
+    Amounts are underlying tokens. The liquidity fields are None when there is
+    no position (nothing to protect, so they are not read).
+    """
+
+    pool_id: str
+    position: Decimal
+    withdrawable: Optional[Decimal] = None
+    utilization: Optional[Decimal] = None
 
 
 class ProtocolPool:

@@ -6,14 +6,19 @@ https://moonwell.fi/
 Phase 3 Sprint 2: Read-only implementation with REAL BASE MAINNET data.
 """
 
-from typing import Any, Dict, List, Optional
+import asyncio
+from typing import Any, Dict, List, Optional, Tuple
 from decimal import Decimal
+
+from eth_typing import ChecksumAddress
+from web3 import Web3
+
 from src.utils.logger import get_logger
 from src.security.audit import AuditLogger, AuditEventType, AuditSeverity
 from src.utils.web3_provider import get_web3
 from src.utils.config import get_settings
 from src.data.oracles import create_price_oracle
-from .base import BaseProtocol, ProtocolPool
+from .base import BaseProtocol, HeldVenueState, ProtocolPool
 
 logger = get_logger(__name__)
 
@@ -166,6 +171,9 @@ class MoonwellProtocol(BaseProtocol):
             abi=COMPTROLLER_ABI,
         )
 
+        # token symbol -> (mToken, underlying decimals); fixed once a market is listed
+        self._markets: Dict[str, Tuple[ChecksumAddress, int]] = {}
+
         # Initialize price oracle for TVL calculations
         self._init_price_oracle(config)
 
@@ -240,6 +248,14 @@ class MoonwellProtocol(BaseProtocol):
         apy_percentage = apy_decimal * Decimal(100)
 
         return apy_percentage
+
+    @staticmethod
+    def _utilization(cash: int, borrows: int, reserves: int) -> Optional[Decimal]:
+        """Borrows over what suppliers are owed; None when that has no meaning."""
+        supply = cash + borrows - reserves
+        if supply > 0:
+            return Decimal(borrows) / Decimal(supply)
+        return None if borrows > 0 else Decimal(0)
 
     async def get_pools(self) -> List[ProtocolPool]:
         """Fetch all available lending markets from Moonwell on Base mainnet.
@@ -336,12 +352,7 @@ class MoonwellProtocol(BaseProtocol):
                     # Utilization exceeds 1 once borrows outgrow what suppliers are
                     # owed (a drained market). Borrows against no net supply have no
                     # meaningful ratio: None = unknown, which blocks deposits.
-                    total_supply = cash + total_borrows - total_reserves
-                    utilization: Optional[Decimal]
-                    if total_supply > 0:
-                        utilization = Decimal(total_borrows) / Decimal(total_supply)
-                    else:
-                        utilization = None if total_borrows > 0 else Decimal(0)
+                    utilization = self._utilization(cash, total_borrows, total_reserves)
                     # Redeems are paid from the market's cash and nothing else.
                     withdrawable_usd = Decimal(cash) / Decimal(10**decimals) * token_price_usd
 
@@ -616,6 +627,51 @@ class MoonwellProtocol(BaseProtocol):
         except Exception as e:
             logger.error(f"Failed to get user balance for {pool_id}: {e}")
             return Decimal("0")
+
+    async def read_held_state(self, token: str, wallet: str) -> HeldVenueState:
+        """Our position and the market's exit liquidity, in a few direct reads.
+
+        Raises on any failed read. Unlike get_user_balance, a failure must never
+        look like an empty position: the liquidity monitor would stand down.
+        """
+        checksummed = Web3.to_checksum_address(wallet)
+        return await asyncio.to_thread(self._read_held_state, token, checksummed)
+
+    def _read_held_state(self, token: str, wallet: str) -> HeldVenueState:
+        address, decimals = self._find_market(token)
+        market = self.web3.eth.contract(address=address, abi=MTOKEN_ABI).functions
+        pool_id = f"moonwell-{token.lower()}"
+        mtokens = int(market.balanceOf(wallet).call())
+        if mtokens == 0:
+            return HeldVenueState(pool_id, Decimal(0))
+        rate = int(market.exchangeRateStored().call())
+        cash = int(market.getCash().call())
+        return HeldVenueState(
+            pool_id=pool_id,
+            position=Decimal(mtokens * rate // 10**18) / 10**decimals,
+            withdrawable=Decimal(cash) / 10**decimals,
+            utilization=self._utilization(
+                cash, int(market.totalBorrows().call()), int(market.totalReserves().call())
+            ),
+        )
+
+    def _find_market(self, token: str) -> Tuple[ChecksumAddress, int]:
+        """(mToken, underlying decimals) for a token symbol; looked up once."""
+        if token not in self._markets:
+            for address in self.comptroller_contract.functions.getAllMarkets().call():
+                market = self.web3.eth.contract(address=address, abi=MTOKEN_ABI)
+                try:
+                    underlying = market.functions.underlying().call()
+                    erc20 = self.web3.eth.contract(address=underlying, abi=ERC20_ABI)
+                    if erc20.functions.symbol().call().upper() != token.upper():
+                        continue
+                    self._markets[token] = (address, int(erc20.functions.decimals().call()))
+                    break
+                except Exception as e:  # native ETH market, or a failed read
+                    logger.debug(f"[MOONWELL] Skipping market {address}: {e}")
+            else:
+                raise ValueError(f"No Moonwell market found for {token}")
+        return self._markets[token]
 
     async def estimate_gas(self, operation: str, params: Dict[str, Any]) -> int:
         """Estimate gas for Moonwell operations.
