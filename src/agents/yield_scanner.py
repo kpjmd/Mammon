@@ -5,7 +5,7 @@ all supported DeFi protocols to identify yield opportunities.
 """
 
 import asyncio
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from decimal import Decimal
 from datetime import datetime, UTC, timedelta
 from src.protocols.aerodrome import AerodromeProtocol
@@ -13,6 +13,7 @@ from src.protocols.morpho_vault import MorphoVaultProtocol
 from src.protocols.aave import AaveV3Protocol
 from src.protocols.moonwell import MoonwellProtocol
 from src.data.oracles import create_price_oracle
+from src.strategies.liquidity_policy import LiquidityPolicy, VenueLiquidity
 from src.security.audit import AuditLogger, AuditEventType, AuditSeverity
 from src.utils.logger import get_logger
 from src.utils.circuit_breaker import CircuitBreaker
@@ -67,6 +68,41 @@ class YieldOpportunity:
         self.tokens = tokens
         self.metadata = metadata or {}
 
+    @property
+    def liquidity(self) -> VenueLiquidity:
+        """What the venue could pay out, as published in this scan's metadata."""
+        return VenueLiquidity.from_metadata(self.metadata)
+
+
+def split_enterable(
+    opportunities: List[YieldOpportunity],
+    policy: LiquidityPolicy,
+    position_usd: Decimal,
+) -> Tuple[List[YieldOpportunity], List[YieldOpportunity]]:
+    """Split opportunities into (may receive a deposit, may not), order kept.
+
+    Applied before any ranking: a drained market quotes its highest APY exactly
+    when nothing can be withdrawn from it.
+
+    Args:
+        opportunities: Scan results.
+        policy: Entry thresholds.
+        position_usd: Position size the venue must be able to pay back out.
+    """
+    enterable: List[YieldOpportunity] = []
+    blocked: List[YieldOpportunity] = []
+    for opp in opportunities:
+        check = policy.check_entry(opp.liquidity, position_usd)
+        if check.eligible:
+            enterable.append(opp)
+            continue
+        blocked.append(opp)
+        logger.info(
+            f"🚱 Liquidity gate: no deposits into {opp.protocol} {opp.pool_name} "
+            f"({opp.apy:.2f}% APY): {check.reason}"
+        )
+    return enterable, blocked
+
 
 class YieldScannerAgent:
     """Agent for scanning and comparing yields across DeFi protocols.
@@ -95,6 +131,7 @@ class YieldScannerAgent:
         """
         self.config = config
         self.dry_run_mode = config.get("dry_run_mode", True)
+        self.liquidity_policy = LiquidityPolicy.from_config(config)
         self.audit_logger = AuditLogger()
 
         # Use shared price oracle if provided, otherwise create new one
@@ -351,8 +388,12 @@ class YieldScannerAgent:
         # Get all opportunities
         all_opportunities = await self.scan_all_protocols()
 
-        # Find better opportunities
-        better_opportunities = [opp for opp in all_opportunities if opp.apy > current_apy]
+        # Find better opportunities among venues that could take a deposit
+        better_opportunities, _ = split_enterable(
+            [opp for opp in all_opportunities if opp.apy > current_apy],
+            self.liquidity_policy,
+            Decimal("0"),
+        )
 
         # Calculate potential gains
         if better_opportunities:
@@ -405,11 +446,14 @@ class YieldScannerAgent:
         self,
         token: str,
         protocol_allowlist: Optional[List[str]] = None,
+        position_usd: Decimal = Decimal("0"),
     ) -> Optional[YieldOpportunity]:
         """Find the highest yield for a specific token across all protocols.
 
         This is the CORE VALUE PROPOSITION: Find the absolute best yield
-        for a given token across all integrated protocols.
+        for a given token across all integrated protocols. Venues that fail
+        the liquidity entry gate (or publish no liquidity data) are dropped
+        before ranking.
 
         Args:
             token: Token symbol to search for (e.g., 'USDC', 'WETH')
@@ -419,9 +463,12 @@ class YieldScannerAgent:
                 will actually execute a deposit must restrict to protocols
                 with working execution, or this can recommend a protocol
                 that fails at execution time.
+            position_usd: Position the deposit would result in; raises the
+                gate's cash floor for large positions.
 
         Returns:
-            YieldOpportunity with highest APY for the token, or None if not found
+            YieldOpportunity with highest APY for the token, or None if no
+            eligible venue was found
         """
         logger.info(f"🔍 Searching for best {token} yield across all protocols...")
 
@@ -442,6 +489,16 @@ class YieldScannerAgent:
 
         if not token_opportunities:
             logger.warning(f"No {token} opportunities found across any protocol")
+            return None
+
+        token_opportunities, blocked = split_enterable(
+            token_opportunities, self.liquidity_policy, position_usd
+        )
+        if not token_opportunities:
+            logger.warning(
+                f"No {token} venue passes the liquidity gate "
+                f"({len(blocked)} blocked); nothing to deposit into"
+            )
             return None
 
         # Already sorted by APY (descending), so first is best
@@ -472,6 +529,7 @@ class YieldScannerAgent:
                 "best_protocol": best.protocol,
                 "best_apy": str(best.apy),
                 "alternatives_count": len(token_opportunities) - 1,
+                "blocked_by_liquidity": [opp.protocol for opp in blocked],
             },
         )
 

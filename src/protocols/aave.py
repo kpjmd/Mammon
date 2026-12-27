@@ -6,7 +6,7 @@ https://aave.com/
 Phase 3 Sprint 2: Read-only implementation with REAL BASE MAINNET data.
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from decimal import Decimal
 from src.utils.logger import get_logger
 from src.security.audit import AuditLogger, AuditEventType, AuditSeverity
@@ -215,6 +215,34 @@ class AaveV3Protocol(BaseProtocol):
 
         return apy_percentage
 
+    @staticmethod
+    def _read_exit_liquidity(
+        token_contract: Any, atoken_address: str, atoken_supply: int, decimals: int
+    ) -> Tuple[Optional[Decimal], Optional[Decimal]]:
+        """Read what suppliers could withdraw now, and the share they could not.
+
+        The aToken contract holds the reserve's unborrowed underlying, so its
+        balance is the most that can leave.
+
+        A failed read returns (None, None) rather than raising: the reserve
+        stays in the scan (a held position must still be reconciled) but the
+        liquidity gate refuses deposits into it.
+
+        Returns:
+            (withdrawable underlying tokens, utilization); None = unknown
+        """
+        try:
+            held = int(token_contract.functions.balanceOf(atoken_address).call())
+        except Exception as e:
+            logger.warning(f"[AAVE V3] Liquidity read failed for aToken {atoken_address}: {e}")
+            return None, None
+        withdrawable = Decimal(held) / Decimal(10**decimals)
+        if atoken_supply <= 0:
+            return withdrawable, None
+        # Donated/treasury underlying can push the balance above the supply.
+        utilization = max(Decimal(1) - Decimal(held) / Decimal(atoken_supply), Decimal(0))
+        return withdrawable, utilization
+
     async def get_pools(self) -> List[ProtocolPool]:
         """Fetch all available lending markets from Aave V3 on Base mainnet.
 
@@ -299,9 +327,15 @@ class AaveV3Protocol(BaseProtocol):
                     supply_apy = self._ray_to_apy(current_liquidity_rate)
                     borrow_apy = self._ray_to_apy(current_variable_borrow_rate)
 
-                    # Calculate utilization
-                    # Note: This is simplified - real calculation needs total borrows
-                    utilization = Decimal(0.70)  # Placeholder, needs debt token query
+                    # Exit liquidity: the underlying the aToken actually holds
+                    withdrawable_tokens, utilization = self._read_exit_liquidity(
+                        token_contract, atoken_address, total_supply, decimals
+                    )
+                    withdrawable_usd = (
+                        withdrawable_tokens * token_price_usd
+                        if withdrawable_tokens is not None
+                        else None
+                    )
 
                     # Create pool
                     pool = ProtocolPool(
@@ -315,6 +349,7 @@ class AaveV3Protocol(BaseProtocol):
                             "atoken_address": atoken_address,
                             "borrow_apy": borrow_apy,
                             "utilization": utilization,
+                            "withdrawable_usd": withdrawable_usd,
                             "liquidity_rate": current_liquidity_rate,
                             "variable_borrow_rate": current_variable_borrow_rate,
                             "protocol_version": "v3",

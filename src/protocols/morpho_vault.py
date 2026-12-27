@@ -261,6 +261,14 @@ class VaultState:
     def liquidity(self) -> int:
         return sum(a.available_liquidity for a in self.allocations)
 
+    @property
+    def utilization(self) -> Optional[Decimal]:
+        """Share of the vault's deposits that could not be withdrawn right now."""
+        total = self.snapshot.total_assets
+        if total <= 0:
+            return None
+        return max(Decimal(1) - Decimal(self.liquidity) / Decimal(total), Decimal(0))
+
 
 def _same_address(a: str, b: str) -> bool:
     return Web3.to_checksum_address(a) == Web3.to_checksum_address(b)
@@ -475,7 +483,8 @@ class MorphoVaultProtocol(BaseProtocol):
         try:
             return Decimal(str(await self.price_oracle.get_price(token)))
         except Exception as e:
-            # TVL is informational only (never sizes a trade); USDC ~ $1.
+            # Only feeds TVL and the liquidity gate's $M-scale floors, never a
+            # trade size, so USDC ~ $1 is close enough.
             logger.warning(f"[MORPHO] Price oracle failed for {token}: {e}; using $1")
             return Decimal("1")
 
@@ -516,6 +525,8 @@ class MorphoVaultProtocol(BaseProtocol):
                 "timelock": snapshot.timelock,
                 "gross_apy": state.gross_apr,
                 "liquidity": Decimal(state.liquidity) / scale,
+                "withdrawable_usd": Decimal(state.liquidity) / scale * price,
+                "utilization": state.utilization,
                 "share_price": snapshot.share_price,
                 "allocations": [
                     {

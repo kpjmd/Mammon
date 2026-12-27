@@ -530,3 +530,45 @@ async def test_concentration_all_same_protocol(risk_assessor):
 
     assert assessment.factors["max_concentration_pct"] == 1.0
     assert assessment.factors["num_positions"] == 1
+
+
+# ===== TARGET LIQUIDITY =====
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "utilization,withdrawable",
+    [
+        (Decimal("1.02"), Decimal("0")),
+        (Decimal("0.95"), Decimal("50000000")),
+        (Decimal("0.50"), Decimal("109.99")),
+    ],
+)
+async def test_rebalance_into_frozen_target_is_critical(risk_assessor, utilization, withdrawable):
+    """Even the safest protocol is blocked when it could not pay the deposit back."""
+    result = await risk_assessor.assess_rebalance_risk(
+        "Moonwell",
+        "Aave V3",
+        Decimal("110"),
+        target_utilization=utilization,
+        target_withdrawable_usd=withdrawable,
+    )
+    assert result.risk_level == RiskLevel.CRITICAL
+    assert result.factors["target_frozen"] is True
+    assert not risk_assessor.should_proceed(result, allow_high_risk=True)
+
+
+@pytest.mark.asyncio
+async def test_rebalance_utilization_raises_score_without_blocking(risk_assessor):
+    base = await risk_assessor.assess_rebalance_risk("Moonwell", "Aave V3", Decimal("110"))
+    result = await risk_assessor.assess_rebalance_risk(
+        "Moonwell",
+        "Aave V3",
+        Decimal("110"),
+        target_utilization=Decimal("0.80"),
+        target_withdrawable_usd=Decimal("23000000"),
+    )
+    assert result.risk_score == base.risk_score + Decimal("12")
+    assert result.factors["target_frozen"] is False
+    assert risk_assessor.should_proceed(result)
+    assert "80.0%" in result.detailed_analysis

@@ -10,7 +10,7 @@ Strategy Logic:
 4. No risk weighting (pure APY optimization)
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 from decimal import Decimal
 from src.strategies.base_strategy import (
     BaseStrategy,
@@ -86,6 +86,7 @@ class SimpleYieldStrategy(BaseStrategy):
         self,
         current_positions: Dict[str, Decimal],
         available_yields: Dict[str, Decimal],
+        blocked_targets: Collection[str] = (),
     ) -> List[RebalanceRecommendation]:
         """Find highest yield opportunities for each current position.
 
@@ -95,6 +96,7 @@ class SimpleYieldStrategy(BaseStrategy):
         Args:
             current_positions: Current positions (protocol->amount in USD)
             available_yields: Available yields (protocol->apy as percentage)
+            blocked_targets: Held protocols that must not receive funds
 
         Returns:
             List of profitable rebalance recommendations
@@ -106,6 +108,11 @@ class SimpleYieldStrategy(BaseStrategy):
 
         recommendations = []
         self.last_rejections = []
+        targets = {
+            protocol: apy
+            for protocol, apy in available_yields.items()
+            if protocol in self.supported_protocols and protocol not in blocked_targets
+        }
 
         logger.info(
             f"Analyzing {len(current_positions)} positions against "
@@ -128,7 +135,7 @@ class SimpleYieldStrategy(BaseStrategy):
                 # was excluded, e.g. a tripped Morpho vault guard). Reading
                 # that as 0% would recommend an exit on every scan blip, so
                 # hold and leave a trace instead.
-                self._hold_without_yield(current_protocol, available_yields)
+                self._hold_without_yield(current_protocol, targets)
                 continue
 
             current_apy = available_yields[current_protocol]
@@ -139,12 +146,7 @@ class SimpleYieldStrategy(BaseStrategy):
             best_apy = current_apy
             logger.info(f"🔍 DEBUG: Searching for better yields than {current_apy}%...")
 
-            for protocol, apy in available_yields.items():
-                # Skip unsupported protocols
-                if protocol not in self.supported_protocols:
-                    logger.debug(f"Skipping unsupported protocol: {protocol}")
-                    continue
-
+            for protocol, apy in targets.items():
                 if protocol != current_protocol and apy > best_apy:
                     logger.info(f"🔍 DEBUG: Found better yield: {protocol} @ {apy}% (was best_apy={best_apy}%)")
                     best_protocol = protocol
@@ -223,15 +225,9 @@ class SimpleYieldStrategy(BaseStrategy):
         logger.info(f"Generated {len(recommendations)} recommendations")
         return recommendations
 
-    def _hold_without_yield(
-        self, current_protocol: str, available_yields: Dict[str, Decimal]
-    ) -> None:
+    def _hold_without_yield(self, current_protocol: str, targets: Dict[str, Decimal]) -> None:
         """Hold a position whose venue reported no yield this cycle."""
-        alternatives = {
-            p: apy
-            for p, apy in available_yields.items()
-            if p in self.supported_protocols and p != current_protocol
-        }
+        alternatives = {p: apy for p, apy in targets.items() if p != current_protocol}
         reason = (
             f"Strategy: holding {current_protocol} — no yield data this cycle "
             f"(scan failed or venue excluded); not treating it as 0% APY"

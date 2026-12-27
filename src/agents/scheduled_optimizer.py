@@ -19,6 +19,11 @@ from src.agents.yield_scanner import YieldScannerAgent, YieldOpportunity
 from src.agents.optimizer import OptimizerAgent
 from src.agents.risk_assessor import RiskAssessorAgent
 from src.strategies.base_strategy import RebalanceRecommendation
+from src.strategies.liquidity_policy import (
+    VenueLiquidity,
+    Withdrawability,
+    classify_withdrawability,
+)
 from src.strategies.profitability_calculator import ProfitabilityCalculator
 from src.blockchain.rebalance_executor import RebalanceExecutor, RebalanceExecution
 from src.blockchain.wallet import WalletManager
@@ -26,10 +31,12 @@ from src.data.database import Database, BaseRepository
 from src.data.models import Decision, RebalanceIntent, Transaction
 from src.protocols.morpho_vault_guard import TRIP_SHARE_PRICE
 from src.security.audit import AuditLogger, AuditEventType, AuditSeverity
+from src.security.limits import SpendingLimits
 from src.utils.logger import get_logger
 from src.utils.cycle_breaker import CycleCircuitBreaker
 from src.utils.heartbeat import write_heartbeat
 from src.utils.alerts import get_alert_manager
+from src.utils.liquidity_alerts import HeldLiquidityAlertStore
 
 logger = get_logger(__name__)
 
@@ -150,6 +157,10 @@ class ScheduledOptimizer:
         self.max_deploy_usd: Optional[Decimal] = (
             Decimal(str(_max_deploy)) if _max_deploy is not None else None
         )
+        # The limit RebalanceExecutor validates against (same config, same
+        # parsing): anything larger is refused there, so idle deploys stay
+        # within it instead of failing every cycle.
+        self.max_transaction_usd: Decimal = SpendingLimits(config).max_transaction_usd
 
         # Resilience (WS3): latching circuit breaker + liveness heartbeat
         self.breaker = CycleCircuitBreaker(
@@ -168,6 +179,9 @@ class ScheduledOptimizer:
         )
         self._last_balance_alert: Optional[datetime] = None
         self._alerts = get_alert_manager()
+        self._held_liquidity_alerts = HeldLiquidityAlertStore(
+            config.get("liquidity_alert_state_file")
+        )
         # Set when this cycle's Morpho emergency exit actually sent funds to
         # the wallet; reset at the start of every cycle.
         self._emergency_exit_sent = False
@@ -363,6 +377,7 @@ class ScheduledOptimizer:
 
             # 1. Get current positions
             current_positions = await self._get_current_positions()
+            await self._alert_held_liquidity(current_positions, opportunities)
 
             # 2. Get rebalance recommendations. On a failed shared scan
             # (None) the optimizer falls back to its own scan + error audit.
@@ -388,7 +403,10 @@ class ScheduledOptimizer:
                     logger.info("💰 No positions to rebalance, but found idle capital")
                     self.status.total_opportunities_found += len(idle_capital)
 
-                    deployment_executions = await self._deploy_idle_capital(idle_capital)
+                    deployment_executions = await self._deploy_idle_capital(
+                        idle_capital,
+                        held_usd=sum(current_positions.values(), Decimal("0")),
+                    )
                     executions.extend(deployment_executions)
                 elif current_positions:
                     logger.info(
@@ -437,11 +455,14 @@ class ScheduledOptimizer:
                 # Check risk (CRITICAL always blocks, HIGH blocks unless
                 # explicitly allowed via config)
                 logger.info(f"🔍 SCAN STEP 5.{i}a2: Checking risk...")
+                target_liquidity = self._venue_liquidity(rec.to_protocol, opportunities)
                 risk_assessment = await self.risk_assessor.assess_rebalance_risk(
                     from_protocol=rec.from_protocol,
                     to_protocol=rec.to_protocol,
                     amount=rec.amount,
                     requires_swap=False,
+                    target_utilization=target_liquidity.utilization,
+                    target_withdrawable_usd=target_liquidity.withdrawable_usd,
                 )
                 if not self.risk_assessor.should_proceed(
                     risk_assessment,
@@ -1025,13 +1046,30 @@ class ScheduledOptimizer:
                 expected_apy_improvement=rejection.apy_improvement,
             )
 
+    def _cap_deploy_amount(self, token: str, amount: Decimal) -> Decimal:
+        """Bound one idle deployment by max_deploy_usd and the per-tx limit.
+
+        `amount` is the idle token balance; on the USDC/stablecoin idle path
+        that is ~1:1 with USD, so the USD ceilings apply directly. Only the
+        capped slice is deployed; the remainder stays idle for a later cycle.
+        """
+        cap, source = self.max_transaction_usd, "per-transaction limit"
+        if self.max_deploy_usd is not None and self.max_deploy_usd < cap:
+            cap, source = self.max_deploy_usd, "max_deploy_usd"
+        if amount <= cap:
+            return amount
+        logger.info(f"Capping idle {token} deployment: {amount} → {cap} ({source})")
+        return cap
+
     async def _deploy_idle_capital(
-        self, idle_capital: Dict[str, Decimal]
+        self, idle_capital: Dict[str, Decimal], held_usd: Decimal = Decimal("0")
     ) -> List[RebalanceExecution]:
         """Deploy idle capital to the best yield opportunity.
 
         Args:
             idle_capital: Dict of token -> idle amount
+            held_usd: Value already deployed. Added to the deposit when sizing
+                the liquidity gate, since the target may be a held venue.
 
         Returns:
             List of RebalanceExecution results
@@ -1053,21 +1091,17 @@ class ScheduledOptimizer:
         for token, amount in idle_capital.items():
             is_recovery = token.upper() in recovery_tokens
 
-            # Bound a single deployment to max_deploy_usd when set. `amount` is
-            # the idle token balance; on the USDC/stablecoin idle path that is
-            # ~1:1 with USD, so the USD ceiling applies directly. Deploys only
-            # the capped slice and leaves the remainder idle for a later cycle.
-            if self.max_deploy_usd is not None and amount > self.max_deploy_usd:
-                logger.info(
-                    f"Capping idle {token} deployment: {amount} → "
-                    f"{self.max_deploy_usd} (max_deploy_usd)"
-                )
-                amount = self.max_deploy_usd
+            amount = self._cap_deploy_amount(token, amount)
+            if amount <= 0:
+                logger.warning(f"Idle {token} not deployed: deployment cap is zero")
+                continue
 
             try:
                 # Find best yield for this token
                 best_opportunity = await self.yield_scanner.find_best_yield(
-                    token, protocol_allowlist=protocol_allowlist
+                    token,
+                    protocol_allowlist=protocol_allowlist,
+                    position_usd=amount + held_usd,
                 )
 
                 if not best_opportunity:
@@ -1121,11 +1155,14 @@ class ScheduledOptimizer:
 
                 # Check risk (CRITICAL always blocks, HIGH blocks unless
                 # explicitly allowed via config)
+                target_liquidity = VenueLiquidity.from_metadata(best_opportunity.metadata)
                 risk_assessment = await self.risk_assessor.assess_rebalance_risk(
                     from_protocol=None,
                     to_protocol=best_opportunity.protocol,
                     amount=amount,
                     requires_swap=False,
+                    target_utilization=target_liquidity.utilization,
+                    target_withdrawable_usd=target_liquidity.withdrawable_usd,
                 )
                 if not self.risk_assessor.should_proceed(
                     risk_assessment,
@@ -1281,6 +1318,84 @@ class ScheduledOptimizer:
                     f"scripts/morpho_vault_exit.py --live, start the service "
                     f"(docs/morpho_vault.md).",
                 )
+
+    def _venue_liquidity(
+        self, protocol: str, opportunities: Optional[List[YieldOpportunity]]
+    ) -> VenueLiquidity:
+        """This scan's liquidity for a protocol's target-token pool.
+
+        Unknown (never assumed healthy) when the scan failed or the venue is
+        missing from it. Matches the pool the optimizer reads: highest APY.
+        """
+        token = self.target_token.upper()
+        pools = [
+            opp
+            for opp in opportunities or []
+            if opp.protocol == protocol and token in [t.upper() for t in opp.tokens]
+        ]
+        if not pools:
+            return VenueLiquidity()
+        return max(pools, key=lambda opp: opp.apy).liquidity
+
+    async def _alert_held_liquidity(
+        self,
+        positions: Dict[str, Decimal],
+        opportunities: Optional[List[YieldOpportunity]],
+    ) -> None:
+        """Alert (critical, once per state change) on positions we could not exit.
+
+        Covers a venue with less withdrawable than we hold and one whose
+        liquidity cannot be read. Alert only: nothing is withdrawn here.
+        Best-effort: never fails the cycle.
+        """
+        try:
+            self._held_liquidity_alerts.retain(positions)
+            for protocol, position_usd in positions.items():
+                liquidity = self._venue_liquidity(protocol, opportunities)
+                state = classify_withdrawability(liquidity, position_usd)
+                if self._held_liquidity_alerts.observe(protocol, state):
+                    await self._send_held_liquidity_alert(protocol, position_usd, liquidity, state)
+        except Exception as e:  # noqa: BLE001 - alerting must not break a cycle
+            logger.error(f"Held-position liquidity check failed: {e}", exc_info=True)
+
+    async def _send_held_liquidity_alert(
+        self,
+        protocol: str,
+        position_usd: Decimal,
+        liquidity: VenueLiquidity,
+        state: Withdrawability,
+    ) -> None:
+        # The protocol goes in the title: AlertManager dedupes on (level, title).
+        if state is Withdrawability.UNKNOWN:
+            title = f"{protocol} liquidity unknown"
+            message = (
+                f"Holding ${position_usd:.2f} in {protocol}, but its withdrawable "
+                f"cash could not be read this cycle."
+            )
+        else:
+            utilization = (
+                f"{liquidity.utilization:.1%}" if liquidity.utilization is not None else "unknown"
+            )
+            title = f"{protocol} position not fully withdrawable"
+            message = (
+                f"Holding ${position_usd:.2f}, but only "
+                f"${liquidity.withdrawable_usd or Decimal('0'):.2f} can be withdrawn "
+                f"right now (utilization {utilization})."
+            )
+        message += " New deposits there are blocked; the position is still held."
+        logger.critical(f"🚨 {title}: {message}")
+        await self.audit_logger.log_event(
+            event_type=AuditEventType.RISK_ALERT,
+            severity=AuditSeverity.CRITICAL,
+            message=f"{title}: {message}",
+            metadata={
+                "protocol": protocol,
+                "position_usd": str(position_usd),
+                "withdrawable_usd": str(liquidity.withdrawable_usd),
+                "utilization": str(liquidity.utilization),
+            },
+        )
+        await self._safe_alert("critical", title, message)
 
     async def _emergency_exit_tripped_vaults(self) -> None:
         """Auto-exit vaults latched by the share-price (bad-debt) tripwire.

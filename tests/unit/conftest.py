@@ -95,3 +95,13 @@ def _hermetic_wallet_send_lock(tmp_path, monkeypatch):
     import src.utils.process_lock as lock_module
 
     monkeypatch.setattr(lock_module, "DEFAULT_LOCK_FILE", str(tmp_path / "wallet_send.lock"))
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_liquidity_alert_state(tmp_path, monkeypatch):
+    """Keep the held-liquidity alert dedupe state out of the repo's data/ dir."""
+    import src.utils.liquidity_alerts as liquidity_alerts
+
+    monkeypatch.setattr(
+        liquidity_alerts, "DEFAULT_STATE_FILE", str(tmp_path / "liquidity_alerts.json")
+    )

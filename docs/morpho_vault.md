@@ -21,6 +21,12 @@ Raw Morpho Blue markets (`src/protocols/morpho.py`) are no longer scanned. They
 needed per-market parameters, were never executable, and their API query
 failed every cycle.
 
+Like every venue, the vault must also pass the **liquidity gate**
+(`src/strategies/liquidity_policy.py`, `LIQUIDITY_*` settings) before it can be
+ranked by APY: utilization below 92% and at least max($5M, 1000x position)
+withdrawable. For the vault, withdrawable is the cash free in the markets it lends
+to, and utilization is the share of its deposits that is not.
+
 ## What is pinned, and why
 
 Code: `src/protocols/morpho_vault.py` (`MORPHO_VAULTS`). These are constants,

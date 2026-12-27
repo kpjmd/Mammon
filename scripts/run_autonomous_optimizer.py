@@ -23,6 +23,7 @@ sys.path.insert(0, str(project_root))
 
 import asyncio
 import argparse
+from dataclasses import fields
 import signal
 from datetime import datetime, UTC, timedelta
 from decimal import Decimal
@@ -41,6 +42,7 @@ from src.data.oracles import create_price_oracle
 from src.data.database import Database
 from src.data.position_tracker import PositionTracker
 from src.data.performance_tracker import PerformanceTracker
+from src.strategies.liquidity_policy import CONFIG_PREFIX, LiquidityPolicy
 from src.strategies.profitability_calculator import ProfitabilityCalculator
 from src.strategies.simple_yield import SimpleYieldStrategy
 from src.security.audit import AuditLogger
@@ -167,6 +169,11 @@ class AutonomousRunner:
             # Morpho vault guard bounds (scan + pre-deposit re-check).
             "morpho_vault_min_timelock_seconds": self.settings.morpho_vault_min_timelock_seconds,
             "morpho_vault_max_fee": self.settings.morpho_vault_max_fee,
+            # Liquidity gates (deposit eligibility before APY ranking).
+            **{
+                key: getattr(self.settings, key)
+                for key in (CONFIG_PREFIX + f.name for f in fields(LiquidityPolicy))
+            },
             # BitQuery integration settings (Phase 4 Sprint 4)
             "aerodrome_use_bitquery": self.settings.aerodrome_use_bitquery,
             "bitquery_api_key": self.settings.bitquery_api_key,

@@ -12,7 +12,7 @@ Strategy Logic:
 6. Recommend based on risk tolerance
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 from decimal import Decimal
 from src.strategies.base_strategy import BaseStrategy, RebalanceRecommendation
 from src.strategies.profitability_calculator import ProfitabilityCalculator
@@ -86,6 +86,7 @@ class RiskAdjustedStrategy(BaseStrategy):
         self,
         current_positions: Dict[str, Decimal],
         available_yields: Dict[str, Decimal],
+        blocked_targets: Collection[str] = (),
     ) -> List[RebalanceRecommendation]:
         """Find best risk-adjusted opportunities.
 
@@ -95,6 +96,7 @@ class RiskAdjustedStrategy(BaseStrategy):
         Args:
             current_positions: Current positions (protocol->amount in USD)
             available_yields: Available yields (protocol->apy as percentage)
+            blocked_targets: Held protocols that must not receive funds
 
         Returns:
             List of risk-adjusted rebalance recommendations
@@ -128,7 +130,7 @@ class RiskAdjustedStrategy(BaseStrategy):
             # Find alternatives with better APY
             candidates = []
             for protocol, apy in available_yields.items():
-                if protocol == current_protocol:
+                if protocol == current_protocol or protocol in blocked_targets:
                     continue
 
                 apy_improvement = apy - current_apy

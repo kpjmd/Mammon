@@ -5,7 +5,7 @@ This module defines the interface that all yield strategies must implement.
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional
 from decimal import Decimal
 
 
@@ -104,12 +104,15 @@ class BaseStrategy(ABC):
         self,
         current_positions: Dict[str, Decimal],
         available_yields: Dict[str, Decimal],
+        blocked_targets: Collection[str] = (),
     ) -> List[RebalanceRecommendation]:
         """Analyze yield opportunities and generate recommendations.
 
         Args:
             current_positions: Current positions (protocol->amount)
             available_yields: Available yields (protocol->apy)
+            blocked_targets: Held protocols listed only for their current APY;
+                never recommend moving funds into them (liquidity gate)
 
         Returns:
             List of rebalance recommendations
