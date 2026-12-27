@@ -229,8 +229,8 @@ ALLOWANCE_ABI = {
     "type": "function",
 }
 
-# A Morpho vault withdraw within this much of the whole position redeems every
-# share instead (no stranded dust; a tracked amount that lags accrued interest
+# A Morpho vault or Aave withdraw within this much of the whole position takes
+# everything instead (no stranded dust; a tracked amount that lags accrued interest
 # or slightly overstates the balance cannot revert).
 VAULT_FULL_EXIT_DUST_ABS = Decimal("0.01")
 VAULT_FULL_EXIT_DUST_REL = Decimal("0.001")
@@ -435,7 +435,10 @@ class ProtocolActionExecutor:
         elif protocol_name == "Moonwell":
             return await self._withdraw_moonwell(token, amount)
         elif protocol_name == "Morpho":
-            return await self._withdraw_morpho_vault(token, amount, emergency=emergency)
+            if emergency:
+                with self.wallet.urgent_fees():
+                    return await self._withdraw_morpho_vault(token, amount, emergency=True)
+            return await self._withdraw_morpho_vault(token, amount)
         else:
             raise NotImplementedError(
                 f"Transaction execution not yet supported for {protocol_name}. "
@@ -450,14 +453,16 @@ class ProtocolActionExecutor:
         For leaving a venue that is running dry, so a partial withdrawal beats
         none. Sends nothing (success=False, no tx_hash) when less than
         `min_amount` can leave, unless that is the entire position. Results
-        carry `position`, `amount_out` and `remaining`.
+        carry `position`, `amount_out` and `remaining`. Bids the exit priority
+        fee: the cash left is first come, first served.
         """
-        if protocol_name == "Aave V3":
-            return await self._exit_aave_v3(token, min_amount)
-        if protocol_name == "Moonwell":
-            return await self.redeem_available_moonwell(token, min_amount)
-        if protocol_name == "Morpho":
-            return await self._exit_morpho_vault(token, min_amount)
+        with self.wallet.urgent_fees():
+            if protocol_name == "Aave V3":
+                return await self._exit_aave_v3(token, min_amount)
+            if protocol_name == "Moonwell":
+                return await self.redeem_available_moonwell(token, min_amount)
+            if protocol_name == "Morpho":
+                return await self._exit_morpho_vault(token, min_amount)
         raise NotImplementedError(f"No exit path for {protocol_name}")
 
     def _plan_aave_exit(
@@ -620,6 +625,30 @@ class ProtocolActionExecutor:
                 f"Supported protocols: Aave V3, Moonwell, Morpho"
             )
 
+    def _aave_withdraw_amount(
+        self, asset: str, wallet_address: str, amount_raw: int, decimals: int
+    ) -> int:
+        """What to ask the pool for: everything, if that is (nearly) the request.
+
+        Positions are tracked in cents, so a full withdrawal is often a fraction
+        of a cent above the real balance, which Aave rejects.
+        """
+        pool = Web3.to_checksum_address(str(self.aave_pool_address))
+        reader = self.w3.eth.contract(address=pool, abi=AAVE_POOL_ABI)
+        atoken_address = reader.functions.getReserveData(asset).call()[8]
+        atoken = self.w3.eth.contract(address=atoken_address, abi=ERC20_ABI)
+        position_raw = int(atoken.functions.balanceOf(wallet_address).call())
+        dust_raw = max(
+            int(VAULT_FULL_EXIT_DUST_ABS * 10**decimals),
+            int(position_raw * VAULT_FULL_EXIT_DUST_REL),
+        )
+        if amount_raw > position_raw + dust_raw:
+            raise ValueError(
+                f"Aave V3: withdraw {Decimal(amount_raw).scaleb(-decimals)} exceeds "
+                f"position {Decimal(position_raw).scaleb(-decimals)}"
+            )
+        return AAVE_WITHDRAW_ALL if amount_raw >= position_raw - dust_raw else amount_raw
+
     async def _withdraw_aave_v3(self, token: str, amount: Decimal) -> Dict[str, Any]:
         """Execute Aave V3 withdrawal.
 
@@ -641,7 +670,9 @@ class ProtocolActionExecutor:
         # Get token decimals
         token_contract = self.w3.eth.contract(address=token_address, abi=ERC20_ABI)
         decimals = token_contract.functions.decimals().call()
-        amount_wei = int(amount * Decimal(10**decimals))
+        amount_wei = self._aave_withdraw_amount(
+            token_address, wallet_address, int(amount * Decimal(10**decimals)), decimals
+        )
 
         # Build withdraw transaction
         # withdraw(address asset, uint256 amount, address to)

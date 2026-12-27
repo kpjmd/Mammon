@@ -10,15 +10,31 @@ Phase 3 Sprint 3: Orchestrates the complete optimization flow:
 3. Generate recommendations with audit logging
 """
 
-from typing import Any, Collection, Dict, List, Optional, Set, Tuple
+from dataclasses import dataclass, field
+from typing import Any, Collection, Dict, List, Optional, Set
 from decimal import Decimal
-from src.agents.yield_scanner import YieldScannerAgent, YieldOpportunity, split_enterable
+from src.agents.yield_scanner import (
+    YieldOpportunity,
+    YieldScannerAgent,
+    split_enterable,
+    split_scored,
+)
 from src.strategies.base_strategy import BaseStrategy, RebalanceRecommendation
 from src.strategies.liquidity_policy import LiquidityPolicy
 from src.security.audit import AuditLogger, AuditEventType, AuditSeverity
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
+
+
+@dataclass
+class RankedVenues:
+    """What the strategy may choose from, keyed by protocol."""
+
+    expected_apy: Dict[str, Decimal] = field(default_factory=dict)
+    scores: Dict[str, Decimal] = field(default_factory=dict)
+    # Held venues listed only as the baseline to beat; never a target.
+    blocked_targets: Set[str] = field(default_factory=set)
 
 
 class OptimizerAgent:
@@ -136,13 +152,13 @@ class OptimizerAgent:
         logger.info("🔍 OPTIMIZER STEP 3: Building yields dictionary...")
         # Any position may end up merged into one venue, so size the liquidity
         # gate on the whole portfolio.
-        available_yields, blocked_targets = self._gated_yields(
+        ranked = self._ranked_venues(
             opportunities,
             position_usd=sum(current_positions.values(), Decimal("0")),
             held=current_positions,
         )
         logger.info(
-            f"✅ OPTIMIZER STEP 3: Built yields dictionary with {len(available_yields)} protocols"
+            f"✅ OPTIMIZER STEP 3: Built yields dictionary with {len(ranked.scores)} protocols"
         )
 
         # Handle empty positions
@@ -156,8 +172,9 @@ class OptimizerAgent:
         try:
             recommendations = await self.strategy.analyze_opportunities(
                 current_positions=current_positions,
-                available_yields=available_yields,
-                blocked_targets=blocked_targets,
+                available_yields=ranked.expected_apy,
+                blocked_targets=ranked.blocked_targets,
+                scores=ranked.scores,
             )
             logger.info(f"✅ OPTIMIZER STEP 4: Strategy generated {len(recommendations)} recommendations")
         except Exception as e:
@@ -244,13 +261,13 @@ class OptimizerAgent:
             return {}
 
         # Step 2: Convert to yields dictionary
-        available_yields, _ = self._gated_yields(opportunities, position_usd=total_capital)
+        ranked = self._ranked_venues(opportunities, position_usd=total_capital)
 
         # Step 3: Call strategy to calculate optimal allocation
         try:
             allocation = self.strategy.calculate_optimal_allocation(
                 total_capital=total_capital,
-                opportunities=available_yields,
+                opportunities=ranked.scores,
             )
             logger.info(
                 f"Strategy allocated capital across {len(allocation)} protocols"
@@ -290,82 +307,49 @@ class OptimizerAgent:
         logger.info(f"✅ Allocation complete: {len(allocation)} protocols")
         return allocation
 
-    def _gated_yields(
+    def _ranked_venues(
         self,
         opportunities: List[YieldOpportunity],
         position_usd: Decimal,
         held: Collection[str] = (),
-    ) -> Tuple[Dict[str, Decimal], Set[str]]:
-        """Yields the strategy may rank, after the liquidity entry gate.
+    ) -> RankedVenues:
+        """Expected APY and score per protocol, after the liquidity entry gate.
 
-        Venues we could not safely enter are dropped, except held ones: their
-        APY is still the baseline an alternative has to beat. Those are named
-        in the second value so the strategy never moves more money into them.
+        Venues we could not safely enter are dropped, except held ones: they
+        are still the baseline an alternative has to beat. A venue without 72h
+        yield history is dropped even if held; the strategy then holds it.
+
+        Only pools of `self.target_token` count, since positions are
+        single-token. A protocol with several keeps its best-scoring one.
 
         Args:
             opportunities: Scan results.
             position_usd: Position size the target must be able to pay back.
             held: Protocols we currently have a position in.
-
-        Returns:
-            (protocol -> APY, held protocols that must not be a target)
         """
-        enterable, blocked = split_enterable(
-            self._for_target_token(opportunities), self.liquidity_policy, position_usd
-        )
-        yields = self._build_yields_dictionary(enterable)
-        held_blocked = self._build_yields_dictionary(
-            [opp for opp in blocked if opp.protocol in held and opp.protocol not in yields]
-        )
-        return {**yields, **held_blocked}, set(held_blocked)
-
-    def _for_target_token(self, opportunities: List[YieldOpportunity]) -> List[YieldOpportunity]:
         token = self.target_token.upper()
-        return [opp for opp in opportunities if token in [t.upper() for t in opp.tokens]]
-
-    def _build_yields_dictionary(
-        self,
-        opportunities: List[YieldOpportunity],
-    ) -> Dict[str, Decimal]:
-        """Convert YieldOpportunity list to protocol->APY dictionary.
-
-        Takes the highest APY for each protocol, considering only pools
-        for `self.target_token` — current_positions/recommendations are
-        single-token (USDC by default), so comparing against a protocol's
-        APY on an unrelated token (e.g. its WETH pool) would be invalid.
-
-        Args:
-            opportunities: List of YieldOpportunity objects from scanner
-
-        Returns:
-            Dict mapping protocol name to best APY for the target token
-            Example: {"Aave V3": Decimal("5.5"), "Morpho": Decimal("7.2")}
-        """
-        logger.info(f"🔍 DEBUG: _build_yields_dictionary() called with {len(opportunities)} opportunities")
-        yields_dict: Dict[str, Decimal] = {}
-
-        target_opportunities = self._for_target_token(opportunities)
-        logger.info(
-            f"🔍 DEBUG: {len(target_opportunities)}/{len(opportunities)} opportunities "
-            f"match target token '{self.target_token}'"
+        enterable, blocked = split_enterable(
+            [opp for opp in opportunities if token in [t.upper() for t in opp.tokens]],
+            self.liquidity_policy,
+            position_usd,
         )
-
-        for i, opp in enumerate(target_opportunities):
-            protocol = opp.protocol
-            apy = opp.apy
-
-            if i < 5:  # Log first 5 opportunities
-                logger.info(f"🔍 DEBUG: Opportunity {i+1}: protocol='{protocol}', apy={apy}%, pool={opp.pool_id}")
-
-            # Keep the highest APY for each protocol
-            if protocol not in yields_dict or apy > yields_dict[protocol]:
-                yields_dict[protocol] = apy
-
-        logger.info(f"🔍 DEBUG: Built yields dictionary with {len(yields_dict)} protocols:")
-        for protocol, apy in sorted(yields_dict.items(), key=lambda x: x[1], reverse=True)[:10]:
-            logger.info(f"🔍 DEBUG:   '{protocol}': {apy}%")
-
-        return yields_dict
+        ranked = RankedVenues()
+        for opp, net in split_scored(enterable)[0]:  # best first
+            if opp.protocol not in ranked.scores:
+                ranked.scores[opp.protocol] = net.score
+                ranked.expected_apy[opp.protocol] = net.expected_apy
+        enterable_protocols = {opp.protocol for opp in enterable}
+        baselines = [
+            opp
+            for opp in blocked
+            if opp.protocol in held and opp.protocol not in enterable_protocols
+        ]
+        for opp, net in split_scored(baselines)[0]:
+            if opp.protocol not in ranked.scores:
+                ranked.scores[opp.protocol] = net.score
+                ranked.expected_apy[opp.protocol] = net.expected_apy
+                ranked.blocked_targets.add(opp.protocol)
+        return ranked
 
     async def _log_recommendations(
         self,

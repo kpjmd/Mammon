@@ -5,6 +5,9 @@ Supports both CDP wallet provider and local wallet provider.
 """
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Dict, Optional
 from decimal import Decimal
 from datetime import datetime
@@ -23,11 +26,18 @@ from src.security.contract_whitelist import get_contract_whitelist
 from src.utils.logger import get_logger
 from src.utils.validators import is_valid_ethereum_address
 from src.utils.web3_provider import get_web3
-from src.utils.config import get_settings
+from src.utils.config import (
+    DEFAULT_EXIT_PRIORITY_FEE_GWEI,
+    DEFAULT_PRIORITY_FEE_GWEI,
+    get_settings,
+)
 from src.utils.process_lock import wallet_send_lock
 from src.data.oracles import PriceOracle, create_price_oracle
 
 logger = get_logger(__name__)
+
+# True while a task is inside WalletManager.urgent_fees().
+_urgent_fees: ContextVar[bool] = ContextVar("urgent_fees", default=False)
 
 
 class WalletPausedError(Exception):
@@ -931,6 +941,27 @@ class WalletManager:
             )
             raise
 
+    @contextmanager
+    def urgent_fees(self) -> Iterator[None]:
+        """Bid the exit priority fee for sends inside this block.
+
+        For leaving a venue that is running dry, where landing a block earlier
+        can decide whether any cash is left. Scoped to the current task.
+        """
+        token = _urgent_fees.set(True)
+        try:
+            yield
+        finally:
+            _urgent_fees.reset(token)
+
+    def current_priority_fee_gwei(self) -> Decimal:
+        """The priority fee the next transaction would bid."""
+        fee = Decimal(str(self.config.get("priority_fee_gwei", DEFAULT_PRIORITY_FEE_GWEI)))
+        if not _urgent_fees.get():
+            return fee
+        urgent = self.config.get("exit_priority_fee_gwei", DEFAULT_EXIT_PRIORITY_FEE_GWEI)
+        return max(fee, Decimal(str(urgent)))
+
     async def execute_transaction(
         self,
         to: str,
@@ -1042,10 +1073,7 @@ class WalletManager:
             latest_block = w3.eth.get_block("latest")
             base_fee = latest_block.get("baseFeePerGas", 0)
 
-            # Priority fee: 1 gwei unless the caller's config sets another
-            max_priority_fee = w3.to_wei(
-                str(self.config.get("priority_fee_gwei", 1)), "gwei"
-            )
+            max_priority_fee = w3.to_wei(str(self.current_priority_fee_gwei()), "gwei")
             max_fee_per_gas = (base_fee * 2) + max_priority_fee  # 2x base + priority
 
             # CRITICAL SAFETY: Check gas price cap

@@ -14,6 +14,7 @@ from src.protocols.aave import AaveV3Protocol
 from src.protocols.moonwell import MoonwellProtocol
 from src.data.oracles import create_price_oracle
 from src.strategies.liquidity_policy import LiquidityPolicy, VenueLiquidity
+from src.strategies.net_yield import NetYield, NetYieldPolicy
 from src.security.audit import AuditLogger, AuditEventType, AuditSeverity
 from src.utils.logger import get_logger
 from src.utils.circuit_breaker import CircuitBreaker
@@ -73,6 +74,11 @@ class YieldOpportunity:
         """What the venue could pay out, as published in this scan's metadata."""
         return VenueLiquidity.from_metadata(self.metadata)
 
+    @property
+    def net_yield(self) -> Optional[NetYield]:
+        """What we expect to earn here and how it ranks; None if history is missing."""
+        return NetYieldPolicy().assess(self.apy, self.metadata)
+
 
 def split_enterable(
     opportunities: List[YieldOpportunity],
@@ -102,6 +108,35 @@ def split_enterable(
             f"({opp.apy:.2f}% APY): {check.reason}"
         )
     return enterable, blocked
+
+
+def split_scored(
+    opportunities: List[YieldOpportunity],
+) -> Tuple[List[Tuple[YieldOpportunity, NetYield]], List[YieldOpportunity]]:
+    """Split opportunities into (scored, unscorable), best score first.
+
+    A venue whose realized yield is unknown is not ranked at all: falling back
+    to its spot APY would trust the one number that spikes when a market is in
+    trouble.
+    """
+    scored: List[Tuple[YieldOpportunity, NetYield]] = []
+    unscorable: List[YieldOpportunity] = []
+    for opp in opportunities:
+        net = opp.net_yield
+        if net is None:
+            unscorable.append(opp)
+            logger.warning(
+                f"⛔ {opp.protocol} {opp.pool_name}: no 72h yield history, not ranked"
+            )
+            continue
+        scored.append((opp, net))
+        logger.info(
+            f"⚖️  {opp.protocol} {opp.pool_name}: spot {opp.apy:.2f}%, "
+            f"expected {net.expected_apy:.2f}%, penalty {net.penalty:.2f}, "
+            f"score {net.score:.2f}"
+        )
+    scored.sort(key=lambda pair: pair[1].score, reverse=True)
+    return scored, unscorable
 
 
 class YieldScannerAgent:
@@ -448,12 +483,11 @@ class YieldScannerAgent:
         protocol_allowlist: Optional[List[str]] = None,
         position_usd: Decimal = Decimal("0"),
     ) -> Optional[YieldOpportunity]:
-        """Find the highest yield for a specific token across all protocols.
+        """Find the best risk-adjusted yield for a token across all protocols.
 
-        This is the CORE VALUE PROPOSITION: Find the absolute best yield
-        for a given token across all integrated protocols. Venues that fail
-        the liquidity entry gate (or publish no liquidity data) are dropped
-        before ranking.
+        Venues that fail the liquidity entry gate (or publish no liquidity
+        data) are dropped first, then venues without 72h yield history. The
+        rest are ranked by the score in src/strategies/net_yield.py.
 
         Args:
             token: Token symbol to search for (e.g., 'USDC', 'WETH')
@@ -467,8 +501,9 @@ class YieldScannerAgent:
                 gate's cash floor for large positions.
 
         Returns:
-            YieldOpportunity with highest APY for the token, or None if no
-            eligible venue was found
+            The best-scoring YieldOpportunity for the token, or None if no
+            eligible venue was found. What it should earn is
+            `net_yield.expected_apy`, not its spot `apy`.
         """
         logger.info(f"🔍 Searching for best {token} yield across all protocols...")
 
@@ -501,22 +536,25 @@ class YieldScannerAgent:
             )
             return None
 
-        # Already sorted by APY (descending), so first is best
-        best = token_opportunities[0]
+        scored, unscorable = split_scored(token_opportunities)
+        if not scored:
+            logger.warning(f"No {token} venue has 72h yield history; nothing to deposit into")
+            return None
+        best, best_net = scored[0]
 
         # Log results
         logger.info(f"✅ Best {token} yield found:")
         logger.info(f"   Protocol: {best.protocol}")
         logger.info(f"   Pool: {best.pool_name}")
-        logger.info(f"   APY: {best.apy}%")
+        logger.info(f"   Expected APY: {best_net.expected_apy:.2f}% (spot {best.apy:.2f}%)")
         logger.info(f"   TVL: ${best.tvl:,.0f}")
 
         # Show comparison to other options
-        if len(token_opportunities) > 1:
-            second_best = token_opportunities[1]
-            advantage = best.apy - second_best.apy
+        if len(scored) > 1:
+            second, second_net = scored[1]
             logger.info(
-                f"   Advantage: +{advantage}% over {second_best.protocol} ({second_best.apy}%)"
+                f"   Score {best_net.score:.2f}, ahead of {second.protocol} "
+                f"({second_net.score:.2f})"
             )
 
         # Audit log
@@ -528,7 +566,10 @@ class YieldScannerAgent:
                 "token": token,
                 "best_protocol": best.protocol,
                 "best_apy": str(best.apy),
-                "alternatives_count": len(token_opportunities) - 1,
+                "best_expected_apy": str(best_net.expected_apy),
+                "best_score": str(best_net.score),
+                "alternatives_count": len(scored) - 1,
+                "blocked_by_missing_history": [opp.protocol for opp in unscorable],
                 "blocked_by_liquidity": [opp.protocol for opp in blocked],
             },
         )

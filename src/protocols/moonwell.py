@@ -19,6 +19,7 @@ from src.utils.web3_provider import get_web3
 from src.utils.config import get_settings
 from src.data.oracles import create_price_oracle
 from .base import BaseProtocol, HeldVenueState, ProtocolPool
+from .realized_yield import read_realized_apy
 
 logger = get_logger(__name__)
 
@@ -111,6 +112,13 @@ MTOKEN_ABI = [
         "stateMutability": "view",
         "type": "function",
     },
+    {
+        "inputs": [],
+        "name": "exchangeRateCurrent",
+        "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
+        "stateMutability": "nonpayable",
+        "type": "function",
+    },
 ]
 
 # ERC20 ABI for getting token symbols and decimals
@@ -159,6 +167,7 @@ class MoonwellProtocol(BaseProtocol):
         self.network = config.get("network", "base-sepolia")
         self.read_only = config.get("read_only", True)
         self.audit_logger = AuditLogger()
+        self.target_token = str(config.get("target_token", "USDC"))
 
         # Get contract addresses for this network
         self.contracts = MOONWELL_CONTRACTS.get("base-mainnet", {})  # Always read from mainnet
@@ -256,6 +265,17 @@ class MoonwellProtocol(BaseProtocol):
         if supply > 0:
             return Decimal(borrows) / Decimal(supply)
         return None if borrows > 0 else Decimal(0)
+
+    async def _realized_apy(self, token: str, market: Any) -> Optional[Decimal]:
+        """72h realized supply APY; only read for the token we trade."""
+        if token.upper() != self.target_token.upper():
+            return None
+
+        def index(block: int) -> int:
+            # "Current" accrues interest up to the block; "stored" can be hours old.
+            return int(market.functions.exchangeRateCurrent().call(block_identifier=block))
+
+        return await asyncio.to_thread(read_realized_apy, self.web3, index, f"Moonwell {token}")
 
     async def get_pools(self) -> List[ProtocolPool]:
         """Fetch all available lending markets from Moonwell on Base mainnet.
@@ -369,6 +389,7 @@ class MoonwellProtocol(BaseProtocol):
                             "borrow_apy": borrow_apy,
                             "utilization": utilization,
                             "withdrawable_usd": withdrawable_usd,
+                            "realized_apy": await self._realized_apy(token_symbol, mtoken_contract),
                             "supply_rate_per_timestamp": supply_rate,
                             "borrow_rate_per_timestamp": borrow_rate,
                             "cash": cash,

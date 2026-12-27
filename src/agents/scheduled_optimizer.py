@@ -1148,6 +1148,10 @@ class ScheduledOptimizer:
                     f"📊 Best opportunity for {amount} {token}: "
                     f"{best_opportunity.protocol} @ {best_opportunity.apy}% APY"
                 )
+                # Judge the deposit on what the venue has really been paying. No
+                # history means no basis for a deposit: 0% fails every gate.
+                net_yield = best_opportunity.net_yield
+                expected_apy = net_yield.expected_apy if net_yield else Decimal("0")
 
                 # Check daily limits
                 if not self._check_daily_limits():
@@ -1162,7 +1166,7 @@ class ScheduledOptimizer:
                     to_protocol=best_opportunity.protocol,
                     token=token,
                     amount=amount,
-                    expected_apy=best_opportunity.apy,
+                    expected_apy=expected_apy,
                     reason=f"Deploy idle {token} to highest-yielding protocol",
                     confidence=80,  # High confidence for simple deployment
                 )
@@ -1185,7 +1189,7 @@ class ScheduledOptimizer:
                         from_protocol=None,
                         to_protocol=best_opportunity.protocol,
                         approved=-1,
-                        expected_apy_improvement=best_opportunity.apy,
+                        expected_apy_improvement=expected_apy,
                     )
                     continue
 
@@ -1216,7 +1220,7 @@ class ScheduledOptimizer:
                         from_protocol=None,
                         to_protocol=best_opportunity.protocol,
                         approved=-1,
-                        expected_apy_improvement=best_opportunity.apy,
+                        expected_apy_improvement=expected_apy,
                         risk_score=risk_assessment.risk_score,
                     )
                     continue
@@ -1227,7 +1231,7 @@ class ScheduledOptimizer:
                     from_protocol=None,
                     to_protocol=best_opportunity.protocol,
                     approved=1,
-                    expected_apy_improvement=best_opportunity.apy,
+                    expected_apy_improvement=expected_apy,
                     risk_score=risk_assessment.risk_score,
                 )
 
@@ -1253,7 +1257,7 @@ class ScheduledOptimizer:
                             "token": token,
                             "amount": float(amount),
                             "to_protocol": best_opportunity.protocol,
-                            "expected_apy": float(best_opportunity.apy),
+                            "expected_apy": float(expected_apy),
                             "gas_cost_usd": float(execution.total_gas_cost_usd),
                         },
                     )
@@ -1898,9 +1902,9 @@ class ScheduledOptimizer:
                 requires_swap=False,
                 swap_amount_usd=Decimal("0"),
             )
-            if analysis.total_cost > self.recovery_max_gas_usd:
+            if analysis.costs.total_cost > self.recovery_max_gas_usd:
                 logger.warning(
-                    f"Recovery gas ${analysis.total_cost} exceeds ceiling "
+                    f"Recovery gas ${analysis.costs.total_cost} exceeds ceiling "
                     f"${self.recovery_max_gas_usd}"
                 )
                 return False

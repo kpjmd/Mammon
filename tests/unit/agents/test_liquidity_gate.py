@@ -34,6 +34,9 @@ def _no_rpc_lag_waits(monkeypatch):
 
 
 def _opp(protocol: str, apy: str, metadata: Optional[Dict[str, Any]]) -> YieldOpportunity:
+    """A venue that has been paying its spot APY, unless metadata says otherwise."""
+    if metadata:
+        metadata = {"realized_apy": Decimal(apy), **metadata}
     return YieldOpportunity(
         protocol=protocol,
         pool_id=f"{protocol.lower().replace(' ', '-')}-usdc",
@@ -149,7 +152,7 @@ async def test_best_yield_skips_missing_metadata(metadata):
     assert await _scanner(opps[:1]).find_best_yield("USDC") is None
 
 
-async def test_best_yield_ranks_by_apy_among_eligible():
+async def test_best_yield_ranks_among_eligible():
     opps = [MOONWELL_FROZEN, AAVE, _opp("Morpho", "4.3", HEALTHY)]
     assert (await _scanner(opps).find_best_yield("USDC")).protocol == "Morpho"
 

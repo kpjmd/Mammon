@@ -157,7 +157,17 @@ class AutonomousRunner:
             "circuit_breaker_consecutive_failures": self.settings.circuit_breaker_consecutive_failures,
             "circuit_breaker_max_failures_per_day": self.settings.circuit_breaker_max_failures_per_day,
             "recovery_max_gas_usd": float(self.settings.recovery_max_gas_usd),
+            # Fees the wallet really bids. max_priority_fee_gwei is a ceiling, so a
+            # leftover high value in .env cannot raise what a transaction costs.
+            "priority_fee_gwei": min(
+                self.settings.priority_fee_gwei, self.settings.max_priority_fee_gwei
+            ),
+            "exit_priority_fee_gwei": min(
+                self.settings.exit_priority_fee_gwei, self.settings.max_priority_fee_gwei
+            ),
+            "max_gas_price_gwei": self.settings.max_gas_price_gwei,
             "min_apy_improvement": float(self.settings.min_apy_improvement),
+            "min_rebalance_amount": self.settings.min_rebalance_amount,
             "min_profit_usd": float(self.settings.min_profit_usd),
             "max_break_even_days": self.settings.max_break_even_days,
             "max_cost_pct": float(self.settings.max_cost_pct),
@@ -268,7 +278,9 @@ class AutonomousRunner:
 
         # Calculators - CRITICAL: Create profitability_calc BEFORE strategy
         logger.info("⚙️  STEP 7: Creating gas estimator and profitability calculator")
-        gas_estimator = GasEstimator(config["network"], oracle)
+        gas_estimator = GasEstimator(
+            config["network"], oracle, priority_fee_gwei=config["priority_fee_gwei"]
+        )
         logger.info(f"⚙️  MIN_PROFIT_USD loaded from config: ${config['min_profit_usd']}")
         profitability_calc = ProfitabilityCalculator(
             min_annual_gain_usd=Decimal(str(config["min_profit_usd"])),

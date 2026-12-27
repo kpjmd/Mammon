@@ -19,6 +19,7 @@ from src.utils.web3_provider import get_web3
 from src.utils.config import get_settings
 from src.data.oracles import create_price_oracle
 from .base import BaseProtocol, HeldVenueState, ProtocolPool
+from .realized_yield import read_realized_apy
 
 logger = get_logger(__name__)
 
@@ -72,6 +73,13 @@ AAVE_POOL_ABI = [
                 "type": "tuple",
             }
         ],
+        "stateMutability": "view",
+        "type": "function",
+    },
+    {
+        "inputs": [{"internalType": "address", "name": "asset", "type": "address"}],
+        "name": "getReserveNormalizedIncome",
+        "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
         "stateMutability": "view",
         "type": "function",
     },
@@ -137,6 +145,7 @@ class AaveV3Protocol(BaseProtocol):
         self.network = config.get("network", "base-sepolia")
         self.read_only = config.get("read_only", True)
         self.audit_logger = AuditLogger()
+        self.target_token = str(config.get("target_token", "USDC"))
 
         # Get contract addresses for this network
         self.contracts = AAVE_V3_CONTRACTS.get("base-mainnet", {})  # Always read from mainnet
@@ -251,6 +260,18 @@ class AaveV3Protocol(BaseProtocol):
         utilization = max(Decimal(1) - Decimal(held) / Decimal(atoken_supply), Decimal(0))
         return withdrawable, utilization
 
+    async def _realized_apy(self, token: str, asset: str) -> Optional[Decimal]:
+        """72h realized supply APY; only read for the token we trade."""
+        if token.upper() != self.target_token.upper():
+            return None
+
+        def index(block: int) -> int:
+            # Accrued to the block's own time, unlike the stored liquidityIndex.
+            income = self.pool_contract.functions.getReserveNormalizedIncome(asset)
+            return int(income.call(block_identifier=block))
+
+        return await asyncio.to_thread(read_realized_apy, self.web3, index, f"Aave V3 {token}")
+
     async def get_pools(self) -> List[ProtocolPool]:
         """Fetch all available lending markets from Aave V3 on Base mainnet.
 
@@ -358,6 +379,7 @@ class AaveV3Protocol(BaseProtocol):
                             "borrow_apy": borrow_apy,
                             "utilization": utilization,
                             "withdrawable_usd": withdrawable_usd,
+                            "realized_apy": await self._realized_apy(token_symbol, asset_address),
                             "liquidity_rate": current_liquidity_rate,
                             "variable_borrow_rate": current_variable_borrow_rate,
                             "protocol_version": "v3",

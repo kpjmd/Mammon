@@ -12,7 +12,7 @@ Strategy Logic:
 6. Recommend based on risk tolerance
 """
 
-from typing import Any, Collection, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Mapping, Optional
 from decimal import Decimal
 from src.strategies.base_strategy import BaseStrategy, RebalanceRecommendation
 from src.strategies.profitability_calculator import ProfitabilityCalculator
@@ -87,6 +87,7 @@ class RiskAdjustedStrategy(BaseStrategy):
         current_positions: Dict[str, Decimal],
         available_yields: Dict[str, Decimal],
         blocked_targets: Collection[str] = (),
+        scores: Optional[Mapping[str, Decimal]] = None,
     ) -> List[RebalanceRecommendation]:
         """Find best risk-adjusted opportunities.
 
@@ -97,11 +98,13 @@ class RiskAdjustedStrategy(BaseStrategy):
             current_positions: Current positions (protocol->amount in USD)
             available_yields: Available yields (protocol->apy as percentage)
             blocked_targets: Held protocols that must not receive funds
+            scores: Ranking scores (protocol->percentage); None ranks by yield
 
         Returns:
             List of risk-adjusted rebalance recommendations
         """
         recommendations = []
+        ranking = available_yields if scores is None else scores
 
         logger.info(
             f"Analyzing {len(current_positions)} positions with risk-adjusted strategy"
@@ -134,7 +137,8 @@ class RiskAdjustedStrategy(BaseStrategy):
                     continue
 
                 apy_improvement = apy - current_apy
-                if apy_improvement < self.min_apy_improvement:
+                score_improvement = ranking[protocol] - ranking.get(current_protocol, Decimal("0"))
+                if score_improvement < self.min_apy_improvement:
                     continue
 
                 candidates.append((protocol, apy, apy_improvement))
@@ -143,8 +147,8 @@ class RiskAdjustedStrategy(BaseStrategy):
                 logger.debug(f"{current_protocol} has no better alternatives")
                 continue
 
-            # Sort candidates by APY (highest first)
-            candidates.sort(key=lambda x: x[1], reverse=True)
+            # Best-ranked candidates first
+            candidates.sort(key=lambda x: ranking[x[0]], reverse=True)
 
             # Evaluate each candidate
             for target_protocol, target_apy, apy_improvement in candidates:

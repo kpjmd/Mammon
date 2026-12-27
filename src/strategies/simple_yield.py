@@ -1,16 +1,13 @@
-"""Simple yield strategy prioritizing highest APY.
-
-This strategy simply chases the highest available APY with
-profitability validation via ProfitabilityCalculator.
+"""Single-venue strategy: hold the best-ranked venue, move when it pays.
 
 Strategy Logic:
-1. Find highest APY opportunity
-2. Validate profitability (uses ProfitabilityCalculator)
-3. Recommend if profitable
-4. No risk weighting (pure APY optimization)
+1. Find the best-scoring venue (see net_yield.py; plain APY if unscored)
+2. Require its score to beat the current venue's by min_apy_improvement
+3. Require the move to pay for its gas out of the APY we expect to earn
+   (uses ProfitabilityCalculator)
 """
 
-from typing import Any, Collection, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Mapping, Optional
 from decimal import Decimal
 from src.strategies.base_strategy import (
     BaseStrategy,
@@ -24,13 +21,10 @@ logger = get_logger(__name__)
 
 
 class SimpleYieldStrategy(BaseStrategy):
-    """Simple strategy that prioritizes highest APY.
+    """Simple strategy that keeps everything in the best-ranked venue.
 
-    Moves capital to the highest yielding opportunity after
-    validating profitability via ProfitabilityCalculator.
-
-    This is MAMMON's "aggressive" mode: maximize yield without
-    risk considerations.
+    Moves capital to the best-ranked venue after validating
+    profitability via ProfitabilityCalculator.
 
     Attributes:
         profitability_calc: ProfitabilityCalculator instance
@@ -87,16 +81,20 @@ class SimpleYieldStrategy(BaseStrategy):
         current_positions: Dict[str, Decimal],
         available_yields: Dict[str, Decimal],
         blocked_targets: Collection[str] = (),
+        scores: Optional[Mapping[str, Decimal]] = None,
     ) -> List[RebalanceRecommendation]:
-        """Find highest yield opportunities for each current position.
+        """Find the best alternative for each current position.
 
-        For each current position, finds the best alternative yield
-        and validates profitability.
+        A move must win twice: on score, which ranks venues, and on expected
+        APY, which has to earn back the gas. The utilization penalty inside the
+        score is a preference rather than income, so on its own it never
+        justifies paying for a move.
 
         Args:
             current_positions: Current positions (protocol->amount in USD)
-            available_yields: Available yields (protocol->apy as percentage)
+            available_yields: Expected yields (protocol->apy as percentage)
             blocked_targets: Held protocols that must not receive funds
+            scores: Ranking scores (protocol->percentage); None ranks by yield
 
         Returns:
             List of profitable rebalance recommendations
@@ -108,9 +106,10 @@ class SimpleYieldStrategy(BaseStrategy):
 
         recommendations = []
         self.last_rejections = []
+        ranking = available_yields if scores is None else scores
         targets = {
-            protocol: apy
-            for protocol, apy in available_yields.items()
+            protocol: ranking[protocol]
+            for protocol in available_yields
             if protocol in self.supported_protocols and protocol not in blocked_targets
         }
 
@@ -135,22 +134,18 @@ class SimpleYieldStrategy(BaseStrategy):
                 # was excluded, e.g. a tripped Morpho vault guard). Reading
                 # that as 0% would recommend an exit on every scan blip, so
                 # hold and leave a trace instead.
-                self._hold_without_yield(current_protocol, targets)
+                self._hold_without_yield(current_protocol, targets, available_yields)
                 continue
 
             current_apy = available_yields[current_protocol]
             logger.info(f"🔍 DEBUG: Current protocol '{current_protocol}' APY lookup: {current_apy}%")
 
-            # Find best alternative (highest APY that's not current protocol)
+            # Find best alternative (highest score that's not current protocol)
             best_protocol = None
-            best_apy = current_apy
-            logger.info(f"🔍 DEBUG: Searching for better yields than {current_apy}%...")
-
-            for protocol, apy in targets.items():
-                if protocol != current_protocol and apy > best_apy:
-                    logger.info(f"🔍 DEBUG: Found better yield: {protocol} @ {apy}% (was best_apy={best_apy}%)")
-                    best_protocol = protocol
-                    best_apy = apy
+            current_score = best_score = ranking[current_protocol]
+            for protocol, score in targets.items():
+                if protocol != current_protocol and score > best_score:
+                    best_protocol, best_score = protocol, score
 
             # No better option found
             if best_protocol is None:
@@ -159,13 +154,17 @@ class SimpleYieldStrategy(BaseStrategy):
                 )
                 continue
 
-            logger.info(f"🔍 DEBUG: Best alternative: {best_protocol} @ {best_apy}%")
-
-            # Check APY improvement threshold
+            best_apy = available_yields[best_protocol]
             apy_improvement = best_apy - current_apy
-            if apy_improvement < self.min_apy_improvement:
+            logger.info(
+                f"🔍 DEBUG: Best alternative: {best_protocol} @ {best_apy}% (score {best_score})"
+            )
+
+            # Check improvement threshold
+            score_improvement = best_score - current_score
+            if score_improvement < self.min_apy_improvement:
                 reason = (
-                    f"Strategy: APY improvement {apy_improvement:.4f}% below "
+                    f"Strategy: APY improvement {score_improvement:.4f}% below "
                     f"threshold {self.min_apy_improvement}%"
                 )
                 logger.info(f"Skipping {current_protocol} → {best_protocol}: {reason}")
@@ -225,19 +224,24 @@ class SimpleYieldStrategy(BaseStrategy):
         logger.info(f"Generated {len(recommendations)} recommendations")
         return recommendations
 
-    def _hold_without_yield(self, current_protocol: str, targets: Dict[str, Decimal]) -> None:
+    def _hold_without_yield(
+        self,
+        current_protocol: str,
+        targets: Dict[str, Decimal],
+        available_yields: Mapping[str, Decimal],
+    ) -> None:
         """Hold a position whose venue reported no yield this cycle."""
-        alternatives = {p: apy for p, apy in targets.items() if p != current_protocol}
+        alternatives = [p for p in targets if p != current_protocol]
         reason = (
             f"Strategy: holding {current_protocol} — no yield data this cycle "
-            f"(scan failed or venue excluded); not treating it as 0% APY"
+            f"(scan failed, venue excluded or no 72h history); not treating it as 0% APY"
         )
         logger.info(reason)
         if not alternatives:
             return
-        best = max(alternatives, key=alternatives.get)
+        best = max(alternatives, key=lambda p: targets[p])
         self.last_rejections.append(
-            RejectedAlternative(current_protocol, best, None, alternatives[best], reason)
+            RejectedAlternative(current_protocol, best, None, available_yields[best], reason)
         )
 
     def calculate_optimal_allocation(
@@ -245,13 +249,13 @@ class SimpleYieldStrategy(BaseStrategy):
         total_capital: Decimal,
         opportunities: Dict[str, Decimal],
     ) -> Dict[str, Decimal]:
-        """Allocate all capital to highest yield (simple greedy approach).
+        """Allocate all capital to the best-ranked venue (simple greedy approach).
 
         SimpleYieldStrategy puts everything in the single best opportunity.
 
         Args:
             total_capital: Total capital to allocate (USD)
-            opportunities: Available opportunities (protocol->apy)
+            opportunities: Ranking of the venues (protocol->score or apy)
 
         Returns:
             Dict mapping protocol to allocation amount
@@ -262,13 +266,13 @@ class SimpleYieldStrategy(BaseStrategy):
 
         # Find highest APY
         best_protocol = max(opportunities, key=opportunities.get)
-        best_apy = opportunities[best_protocol]
+        best_score = opportunities[best_protocol]
 
         allocation = {best_protocol: total_capital}
 
         logger.info(
             f"Optimal allocation: 100% to {best_protocol} "
-            f"(${total_capital:,.0f} @ {best_apy}% APY)"
+            f"(${total_capital:,.0f}, score {best_score})"
         )
 
         return allocation

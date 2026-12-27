@@ -57,7 +57,7 @@ def create_mock_opportunities() -> List[YieldOpportunity]:
             apy=Decimal("5.5"),
             tvl=Decimal("125_000_000"),
             tokens=["USDC"],
-            metadata={"utilization": 0.7, "withdrawable_usd": Decimal("20_000_000")},
+            metadata={"utilization": 0.7, "realized_apy": Decimal("5.5"), "withdrawable_usd": Decimal("20_000_000")},
         ),
         YieldOpportunity(
             protocol="Morpho",
@@ -66,7 +66,7 @@ def create_mock_opportunities() -> List[YieldOpportunity]:
             apy=Decimal("7.2"),
             tvl=Decimal("45_000_000"),
             tokens=["USDC"],
-            metadata={"utilization": 0.65, "withdrawable_usd": Decimal("20_000_000")},
+            metadata={"utilization": 0.65, "realized_apy": Decimal("7.2"), "withdrawable_usd": Decimal("20_000_000")},
         ),
         YieldOpportunity(
             protocol="Moonwell",
@@ -75,7 +75,7 @@ def create_mock_opportunities() -> List[YieldOpportunity]:
             apy=Decimal("6.0"),
             tvl=Decimal("32_000_000"),
             tokens=["USDC"],
-            metadata={"utilization": 0.72, "withdrawable_usd": Decimal("20_000_000")},
+            metadata={"utilization": 0.72, "realized_apy": Decimal("6.0"), "withdrawable_usd": Decimal("20_000_000")},
         ),
         YieldOpportunity(
             protocol="Aerodrome",
@@ -384,11 +384,11 @@ async def test_optimizer_no_profitable_moves(mock_scanner, simple_yield_strategy
     assert isinstance(recommendations, list), "Should return a list"
 
 
-def test_build_yields_dictionary_filters_by_target_token(mock_scanner, simple_yield_strategy):
+def test_ranking_filters_by_target_token(mock_scanner, simple_yield_strategy):
     """Regression test: yield comparison must not leak a protocol's APY
     from an unrelated token's pool (e.g. WETH) into a USDC comparison.
 
-    Before the fix, _build_yields_dictionary took the highest APY per
+    Before the fix, the optimizer took the highest APY per
     protocol across ALL tokens, so a protocol's WETH pool could outrank
     its USDC pool and get compared against a USDC position.
     """
@@ -420,9 +420,16 @@ def test_build_yields_dictionary_filters_by_target_token(mock_scanner, simple_yi
         ),
     ]
 
-    yields_dict = optimizer._build_yields_dictionary(opportunities)
+    for opp in opportunities:
+        opp.metadata = {
+            "realized_apy": opp.apy,
+            "utilization": Decimal("0.5"),
+            "withdrawable_usd": Decimal("50_000_000"),
+        }
 
-    assert yields_dict == {"Aave V3": Decimal("5.0")}
+    ranked = optimizer._ranked_venues(opportunities, position_usd=Decimal("100"))
+
+    assert ranked.expected_apy == {"Aave V3": Decimal("5.0")}
 
 
 @pytest.mark.asyncio
