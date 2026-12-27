@@ -7,9 +7,11 @@ Phase 4 Sprint 3: Aave V3, Moonwell, and Morpho support. "Morpho" is the
 allowlisted MetaMorpho (ERC-4626) vault from src/protocols/morpho_vault.py.
 """
 
+import asyncio
 from typing import Any, Dict, Optional, Tuple
 from decimal import Decimal
 from web3 import Web3
+from web3.logs import DISCARD
 from src.blockchain.wallet import WalletManager
 from src.protocols.morpho_vault import (
     DEFAULT_MAX_FEE,
@@ -107,7 +109,69 @@ MOONWELL_MTOKEN_ABI = [
         "stateMutability": "nonpayable",
         "type": "function",
     },
+    {
+        "inputs": [],
+        "name": "getCash",
+        "outputs": [{"internalType": "uint256", "name": "", "type": "uint256"}],
+        "stateMutability": "view",
+        "type": "function",
+    },
+    # getAccountSnapshot -> (error code, mToken balance, borrow balance, exchange rate)
+    {
+        "inputs": [{"internalType": "address", "name": "account", "type": "address"}],
+        "name": "getAccountSnapshot",
+        "outputs": [
+            {"internalType": "uint256", "name": "", "type": "uint256"},
+            {"internalType": "uint256", "name": "", "type": "uint256"},
+            {"internalType": "uint256", "name": "", "type": "uint256"},
+            {"internalType": "uint256", "name": "", "type": "uint256"},
+        ],
+        "stateMutability": "view",
+        "type": "function",
+    },
+    {
+        "anonymous": False,
+        "inputs": [
+            {"indexed": False, "internalType": "address", "name": "minter", "type": "address"},
+            {"indexed": False, "internalType": "uint256", "name": "mintAmount", "type": "uint256"},
+            {"indexed": False, "internalType": "uint256", "name": "mintTokens", "type": "uint256"},
+        ],
+        "name": "Mint",
+        "type": "event",
+    },
+    {
+        "anonymous": False,
+        "inputs": [
+            {"indexed": False, "internalType": "address", "name": "redeemer", "type": "address"},
+            {"indexed": False, "internalType": "uint256", "name": "redeemAmount", "type": "uint256"},
+            {"indexed": False, "internalType": "uint256", "name": "redeemTokens", "type": "uint256"},
+        ],
+        "name": "Redeem",
+        "type": "event",
+    },
 ]
+
+# Compound V2 mToken error codes. These calls do NOT revert on failure: they
+# return a code and the transaction still confirms with receipt status 1.
+MTOKEN_ERROR_NAMES = {
+    3: "comptroller rejection",
+    9: "math error",
+    10: "market not fresh",
+    12: "insufficient allowance",
+    13: "insufficient balance",
+    14: "insufficient cash",
+}
+
+# mint/redeem function -> (event proving it happened, its account and amount args)
+_MTOKEN_EVENTS = {
+    "mint": ("Mint", "minter", "mintAmount"),
+    "redeem": ("Redeem", "redeemer", "redeemAmount"),
+    "redeemUnderlying": ("Redeem", "redeemer", "redeemAmount"),
+}
+
+# Interest accrues between reading the position and the redeem executing, so a
+# full redeem needs slightly more cash than the position read a moment ago.
+MTOKEN_FULL_REDEEM_CASH_MARGIN = Decimal("1.0001")
 
 # ERC20 ABI for approve and balance checks
 ERC20_ABI = [
@@ -669,7 +733,8 @@ class ProtocolActionExecutor:
 
         logger.info(f"Current allowance: {current_allowance}, needed: {amount_wei}")
 
-        if current_allowance < amount_wei:
+        approved_now = current_allowance < amount_wei
+        if approved_now:
             # Approve max uint256 to avoid repeated approvals
             logger.info(f"Approving Moonwell mToken to spend {token} (max approval)...")
 
@@ -713,122 +778,203 @@ class ProtocolActionExecutor:
                 "dry_run": True,
             }
 
-        # Build mint transaction (Compound V2 style)
-        tx_data = mtoken_contract.functions.mint(amount_wei).build_transaction({
-            "from": wallet_address,
-            "nonce": self.w3.eth.get_transaction_count(wallet_address),
-        })
-
-        # Execute transaction
-        tx_hash = await self.wallet.send_transaction(
-            to=mtoken_address,
-            data=tx_data["data"],
-            value=Decimal("0"),
+        # A just-mined approval may not be visible on every load-balanced RPC
+        # replica yet, so give the pre-send simulation a few tries.
+        result = await self._execute_mtoken_call(
+            mtoken_contract,
+            "mint",
+            amount_wei,
+            token,
+            decimals,
+            wallet_address,
+            simulate_attempts=3 if approved_now else 1,
         )
+        return {**result, "action": "deposit"}
 
-        receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
-
-        result = {
-            "success": receipt["status"] == 1,
-            "tx_hash": tx_hash,
-            "gas_used": receipt["gasUsed"],
-            "block_number": receipt["blockNumber"],
-            "protocol": "Moonwell",
-            "action": "deposit",
-        }
-
-        await self.audit_logger.log_event(
-            AuditEventType.TRANSACTION_SUBMITTED,
-            AuditSeverity.INFO,
-            f"Deposited {amount} {token} to Moonwell",
-            metadata={
-                "protocol": "Moonwell",
-                "token": token,
-                "amount": str(amount),
-                "tx_hash": tx_hash,
-            },
-        )
-
-        logger.info(f"✅ Deposited {amount} {token} to Moonwell: {tx_hash}")
-        return result
-
-    async def _withdraw_moonwell(self, token: str, amount: Decimal) -> Dict[str, Any]:
-        """Execute Moonwell withdrawal (Compound V2 style).
-
-        Args:
-            token: Token symbol to withdraw
-            amount: Amount to withdraw
-
-        Returns:
-            Transaction receipt
-        """
-        logger.info(f"Withdrawing {amount} {token} from Moonwell...")
-
-        # Get mToken address
-        mtoken_addresses = MOONWELL_MTOKEN_ADDRESSES.get(self.network, {})
-        mtoken_address = mtoken_addresses.get(token)
-
+    def _moonwell_market(self, token: str) -> Tuple[Any, int]:
+        """The mToken contract and underlying decimals for a token."""
+        mtoken_address = MOONWELL_MTOKEN_ADDRESSES.get(self.network, {}).get(token)
         if not mtoken_address:
             raise ValueError(f"Moonwell mToken not configured for {token} on {self.network}")
-
-        token_address = self._get_token_address(token)
-        wallet_address = await self.wallet.get_address()
-
-        # Get token decimals and convert amount
-        token_contract = self.w3.eth.contract(address=token_address, abi=ERC20_ABI)
+        token_contract = self.w3.eth.contract(
+            address=self._get_token_address(token), abi=ERC20_ABI
+        )
         decimals = token_contract.functions.decimals().call()
-        amount_wei = int(amount * Decimal(10**decimals))
+        return self.w3.eth.contract(address=mtoken_address, abi=MOONWELL_MTOKEN_ABI), decimals
 
-        # Create mToken contract instance
-        mtoken_contract = self.w3.eth.contract(address=mtoken_address, abi=MOONWELL_MTOKEN_ABI)
+    async def _withdraw_moonwell(self, token: str, amount: Decimal) -> Dict[str, Any]:
+        """Withdraw an exact underlying amount from Moonwell (Compound V2 style).
+
+        Returns success=False with no transaction when the market would refuse
+        (e.g. code 14, insufficient cash).
+        """
+        mtoken, decimals = self._moonwell_market(token)
+        wallet_address = await self.wallet.get_address()
+        amount_raw = int(amount * Decimal(10**decimals))
+        if amount_raw <= 0:
+            raise ValueError(f"Invalid Moonwell withdraw amount: {amount}")
+        logger.info(f"Withdrawing {amount} {token} from Moonwell...")
+        result = await self._execute_mtoken_call(
+            mtoken, "redeemUnderlying", amount_raw, token, decimals, wallet_address
+        )
+        return {**result, "action": "withdraw"}
+
+    async def redeem_available_moonwell(self, token: str, min_amount: Decimal) -> Dict[str, Any]:
+        """Redeem min(position, market cash), for markets short of cash.
+
+        Redeems every mToken when cash covers the whole position, otherwise
+        exactly the cash available. Sends nothing (success=False) when less
+        than `min_amount` can be redeemed, unless that is the entire position.
+        Results carry `position`, `cash`, `amount_out` and `remaining`.
+        """
+        mtoken, decimals = self._moonwell_market(token)
+        wallet_address = await self.wallet.get_address()
+        scale = Decimal(10**decimals)
+        code, mtokens, _, rate = mtoken.functions.getAccountSnapshot(wallet_address).call()
+        if code != 0:
+            raise ValueError(f"Moonwell getAccountSnapshot failed: {self._mtoken_error(code)}")
+        position_raw = mtokens * rate // 10**18
+        cash_raw = mtoken.functions.getCash().call()
+        state = {
+            "position": Decimal(position_raw) / scale,
+            "cash": Decimal(cash_raw) / scale,
+            "amount_out": Decimal(0),
+            "remaining": Decimal(position_raw) / scale,
+            "action": "withdraw",
+        }
+        if position_raw == 0:
+            return {"success": False, "error": "no Moonwell position", **state}
+
+        full = Decimal(cash_raw) >= position_raw * MTOKEN_FULL_REDEEM_CASH_MARGIN
+        out_raw = position_raw if full else min(position_raw, cash_raw)
+        if out_raw == 0 or (not full and Decimal(out_raw) / scale < min_amount):
+            return {"success": False, "error": "not enough market cash", **state}
+
+        fn_name, arg = ("redeem", mtokens) if full else ("redeemUnderlying", out_raw)
+        result = await self._execute_mtoken_call(
+            mtoken, fn_name, arg, token, decimals, wallet_address
+        )
+        if result.get("dry_run"):
+            result["amount_out"] = Decimal(out_raw) / scale
+        if result["success"]:
+            state["amount_out"] = result["amount_out"]
+            state["remaining"] = (
+                Decimal(0) if full else max(state["position"] - result["amount_out"], Decimal(0))
+            )
+        return {**result, **state}
+
+    @staticmethod
+    def _mtoken_error(code: int) -> str:
+        return f"code {code} ({MTOKEN_ERROR_NAMES.get(code, 'unknown error')})"
+
+    async def _simulate_mtoken_call(self, fn: Any, wallet_address: str, attempts: int) -> int:
+        """Error code the call would return now. Raises if it would revert."""
+        for attempt in range(1, attempts + 1):
+            last = attempt == attempts
+            try:
+                code = int(fn.call({"from": wallet_address}))
+                if code == 0 or last:
+                    return code
+            except Exception:
+                if last:
+                    raise
+            await asyncio.sleep(2)
+        raise ValueError("simulate attempts must be at least 1")
+
+    async def _execute_mtoken_call(
+        self,
+        mtoken: Any,
+        fn_name: str,
+        arg: int,
+        token: str,
+        decimals: int,
+        wallet_address: str,
+        simulate_attempts: int = 1,
+    ) -> Dict[str, Any]:
+        """Simulate, send and verify a mint/redeem on a Moonwell mToken.
+
+        mToken calls report failure by returning a code, not by reverting, so
+        receipt status 1 proves nothing. Success here means the market emitted
+        the matching Mint/Redeem event for our wallet, and `amount_out` is the
+        amount in that event.
+        """
+        fn = getattr(mtoken.functions, fn_name)(arg)
+        code = await self._simulate_mtoken_call(fn, wallet_address, simulate_attempts)
+        base = {"protocol": "Moonwell", "amount_out": Decimal(0)}
+        if code != 0:
+            error = f"Moonwell {fn_name} would fail: {self._mtoken_error(code)}"
+            logger.warning(f"{error}; nothing sent")
+            return {**base, "success": False, "error": error, "error_code": code}
 
         if self.dry_run_mode:
-            logger.info(f"[DRY RUN] Would withdraw {amount} {token} from Moonwell")
+            logger.info(f"[DRY RUN] Would {fn_name} {arg} raw {token} on Moonwell")
             return {
+                **base,
                 "success": True,
-                "tx_hash": f"0xdryrun_withdraw_moonwell_{token}",
-                "gas_used": 150000,
+                "tx_hash": f"0xdryrun_{fn_name}_moonwell_{token}",
+                "gas_used": 250000,
                 "dry_run": True,
             }
 
-        # Build redeemUnderlying transaction (withdraw by underlying amount)
-        tx_data = mtoken_contract.functions.redeemUnderlying(amount_wei).build_transaction({
-            "from": wallet_address,
-            "nonce": self.w3.eth.get_transaction_count(wallet_address),
-        })
-
-        # Execute transaction
         tx_hash = await self.wallet.send_transaction(
-            to=mtoken_address,
-            data=tx_data["data"],
-            value=Decimal("0"),
+            to=mtoken.address, data=mtoken.encode_abi(fn_name, args=[arg]), value=Decimal("0")
         )
-
         receipt = self.w3.eth.wait_for_transaction_receipt(tx_hash)
-
+        moved_raw = self._mtoken_event_amount(mtoken, fn_name, receipt, wallet_address)
+        success = receipt["status"] == 1 and moved_raw > 0
+        amount = Decimal(moved_raw) / Decimal(10**decimals)
         result = {
-            "success": receipt["status"] == 1,
+            **base,
+            "success": success,
             "tx_hash": tx_hash,
             "gas_used": receipt["gasUsed"],
+            "gas_cost_wei": self._receipt_cost_wei(receipt),
             "block_number": receipt["blockNumber"],
-            "protocol": "Moonwell",
-            "action": "withdraw",
+            "amount_out": amount,
         }
-
+        if success:
+            logger.info(f"✅ Moonwell {fn_name}: {amount} {token} ({tx_hash})")
+        else:
+            result["error"] = (
+                f"Moonwell {fn_name} moved no funds (receipt status {receipt['status']}, "
+                f"no {_MTOKEN_EVENTS[fn_name][0]} event)"
+            )
+            logger.error(f"❌ {result['error']}: {tx_hash}")
         await self.audit_logger.log_event(
             AuditEventType.TRANSACTION_SUBMITTED,
-            AuditSeverity.INFO,
-            f"Withdrew {amount} {token} from Moonwell",
+            AuditSeverity.INFO if success else AuditSeverity.ERROR,
+            f"Moonwell {fn_name} {amount} {token}",
             metadata={
                 "protocol": "Moonwell",
                 "token": token,
                 "amount": str(amount),
                 "tx_hash": tx_hash,
+                "success": success,
             },
         )
-
-        logger.info(f"✅ Withdrew {amount} {token} from Moonwell: {tx_hash}")
         return result
+
+    @staticmethod
+    def _mtoken_event_amount(
+        mtoken: Any, fn_name: str, receipt: Any, wallet_address: str
+    ) -> int:
+        """Underlying moved for our wallet, from the market's own event (0 if none)."""
+        event_name, account_arg, amount_arg = _MTOKEN_EVENTS[fn_name]
+        events = getattr(mtoken.events, event_name)().process_receipt(receipt, errors=DISCARD)
+        return sum(
+            int(e["args"][amount_arg])
+            for e in events
+            if e["address"].lower() == mtoken.address.lower()
+            and e["args"][account_arg].lower() == wallet_address.lower()
+        )
+
+    @staticmethod
+    def _receipt_cost_wei(receipt: Any) -> int:
+        """Total fee paid: L2 execution plus the L1 data fee, where reported."""
+        l1_fee = receipt.get("l1Fee") or 0
+        if isinstance(l1_fee, str):
+            l1_fee = int(l1_fee, 16)
+        return int(receipt["gasUsed"]) * int(receipt.get("effectiveGasPrice") or 0) + int(l1_fee)
 
     # ================================================================
     # MORPHO VAULT (METAMORPHO / ERC-4626) METHODS

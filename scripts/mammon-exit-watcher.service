@@ -1,0 +1,29 @@
+[Unit]
+Description=MAMMON Moonwell exit watcher (redeems the frozen USDC position)
+Documentation=https://github.com/kpjmd/Mammon
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/mammon
+Environment="PYTHONUNBUFFERED=1"
+Environment="PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin"
+# Ships in DRY RUN. To go live, add a drop-in (systemctl edit) that sets
+#   Environment="WATCHER_ARGS=--live --confirm EXIT-MOONWELL"
+Environment="WATCHER_ARGS="
+ExecStart=/root/.local/bin/poetry run python -u scripts/moonwell_exit_watcher.py $WATCHER_ARGS
+# Exit 0 = position closed. 2 = refused or not confirmed, 3 = gas budget spent:
+# both need an operator, so do not restart on them. A crash (1) does restart.
+Restart=on-failure
+RestartPreventExitStatus=2 3
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=mammon-exit-watcher
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -87,3 +87,11 @@ def _hermetic_morpho_vault_guard_state(tmp_path, monkeypatch):
     monkeypatch.setattr(
         guard_module, "DEFAULT_STATE_FILE", str(tmp_path / "morpho_vault_guard.json")
     )
+
+
+@pytest.fixture(autouse=True)
+def _hermetic_wallet_send_lock(tmp_path, monkeypatch):
+    """Keep the cross-process wallet send lock out of the repo's data/ dir."""
+    import src.utils.process_lock as lock_module
+
+    monkeypatch.setattr(lock_module, "DEFAULT_LOCK_FILE", str(tmp_path / "wallet_send.lock"))

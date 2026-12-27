@@ -67,3 +67,14 @@ def test_backup_replicates_off_droplet():
     assert text.index("ExecStart=") < text.index("ExecStartPost=")
     # Failures must fail the unit (no SuccessExitStatus masking exit 1).
     assert "SuccessExitStatus" not in text
+
+
+def test_exit_watcher_ships_in_dry_run_and_restarts_on_crash():
+    text = _read("mammon-exit-watcher.service")
+    assert "WorkingDirectory=/root/mammon" in text
+    assert 'Environment="WATCHER_ARGS="' in text
+    exec_start = next(line for line in text.splitlines() if line.startswith("ExecStart="))
+    assert "--live" not in exec_start
+    assert "Restart=on-failure" in text
+    # A Python crash exits 1 and must restart; refusals and budget stops must not.
+    assert "RestartPreventExitStatus=2 3" in text

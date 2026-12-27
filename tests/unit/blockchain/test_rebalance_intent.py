@@ -184,3 +184,37 @@ class TestFullFlow:
         execution = await ex.execute_rebalance(_rec())
         assert execution.success
         assert _intents(db) == []
+
+
+class TestFailedStepsStopTheRebalance:
+    """An executor result with success=False must never be treated as done."""
+
+    def _live(self, db, *, withdraw, deposit=None):
+        ex = _executor(db)
+        ex._validate_recommendation = AsyncMock()
+        ex._check_initial_balances = AsyncMock()
+        ex._deposit_amount = AsyncMock(return_value=Decimal("50"))
+        ok = {"success": True, "tx_hash": "0xok"}
+        ex.protocol_executor.execute_withdraw = AsyncMock(return_value=withdraw)
+        ex.protocol_executor.execute_approve = AsyncMock(return_value=ok)
+        ex.protocol_executor.execute_deposit = AsyncMock(return_value=deposit or ok)
+        ex.config["network"] = "base-mainnet"
+        return ex
+
+    async def test_failed_withdraw_never_deposits_and_is_not_stranded(self, db):
+        ex = self._live(db, withdraw={"success": False, "error": "code 14 (insufficient cash)"})
+        with pytest.raises(RuntimeError, match="insufficient cash"):
+            await ex.execute_rebalance(_rec("Moonwell", "Aave V3"))
+        ex.protocol_executor.execute_approve.assert_not_awaited()
+        ex.protocol_executor.execute_deposit.assert_not_awaited()
+        assert _intents(db)[0].status == "failed"
+
+    async def test_failed_deposit_is_stranded(self, db):
+        ex = self._live(
+            db,
+            withdraw={"success": True, "tx_hash": "0xw"},
+            deposit={"success": False, "tx_hash": "0xd", "error": "no Mint event"},
+        )
+        with pytest.raises(RuntimeError, match="no Mint event"):
+            await ex.execute_rebalance(_rec("Moonwell", "Aave V3"))
+        assert _intents(db)[0].status == "stranded"

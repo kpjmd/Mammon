@@ -579,6 +579,33 @@ class RebalanceExecutor:
             )
             raise
 
+    @staticmethod
+    def _record_step(
+        execution: RebalanceExecution,
+        step: RebalanceStep,
+        label: str,
+        result: Dict[str, Any],
+    ) -> None:
+        """Record an executor result; raise if the step did not succeed.
+
+        Continuing past a failed withdraw would deposit funds that never
+        arrived, and a failed deposit must be classified as stranded.
+        """
+        success = bool(result["success"])
+        error = None if success else str(result.get("error") or "transaction failed")
+        execution.add_step_result(
+            StepResult(
+                step=step,
+                success=success,
+                tx_hash=result.get("tx_hash"),
+                gas_used=result.get("gas_used"),
+                error=error,
+            )
+        )
+        if not success:
+            raise RuntimeError(f"{label} failed: {error} (tx {result.get('tx_hash')})")
+        logger.info(f"✅ {label} successful: {result.get('tx_hash')}")
+
     async def _execute_withdraw_step(
         self,
         recommendation: RebalanceRecommendation,
@@ -597,17 +624,6 @@ class RebalanceExecutor:
                 amount=recommendation.amount,
             )
 
-            execution.add_step_result(
-                StepResult(
-                    step=RebalanceStep.WITHDRAW,
-                    success=result["success"],
-                    tx_hash=result.get("tx_hash"),
-                    gas_used=result.get("gas_used"),
-                )
-            )
-
-            logger.info(f"✅ Withdrawal successful: {result.get('tx_hash')}")
-
         except Exception as e:
             execution.add_step_result(
                 StepResult(
@@ -617,6 +633,8 @@ class RebalanceExecutor:
                 )
             )
             raise
+
+        self._record_step(execution, RebalanceStep.WITHDRAW, "Withdrawal", result)
 
     def _requires_swap(self, recommendation: RebalanceRecommendation) -> bool:
         """Check if swap is required (same token for now = no swap)."""
@@ -714,17 +732,6 @@ class RebalanceExecutor:
                 amount=amount if amount is not None else recommendation.amount,
             )
 
-            execution.add_step_result(
-                StepResult(
-                    step=RebalanceStep.APPROVE_DEPOSIT,
-                    success=result["success"],
-                    tx_hash=result.get("tx_hash"),
-                    gas_used=result.get("gas_used"),
-                )
-            )
-
-            logger.info(f"✅ Approval successful: {result.get('tx_hash')}")
-
         except Exception as e:
             execution.add_step_result(
                 StepResult(
@@ -734,6 +741,8 @@ class RebalanceExecutor:
                 )
             )
             raise
+
+        self._record_step(execution, RebalanceStep.APPROVE_DEPOSIT, "Approval", result)
 
     async def _execute_deposit_step(
         self,
@@ -754,17 +763,6 @@ class RebalanceExecutor:
                 amount=amount if amount is not None else recommendation.amount,
             )
 
-            execution.add_step_result(
-                StepResult(
-                    step=RebalanceStep.DEPOSIT,
-                    success=result["success"],
-                    tx_hash=result.get("tx_hash"),
-                    gas_used=result.get("gas_used"),
-                )
-            )
-
-            logger.info(f"✅ Deposit successful: {result.get('tx_hash')}")
-
         except Exception as e:
             execution.add_step_result(
                 StepResult(
@@ -774,6 +772,8 @@ class RebalanceExecutor:
                 )
             )
             raise
+
+        self._record_step(execution, RebalanceStep.DEPOSIT, "Deposit", result)
 
     async def _verify_final_balances(
         self,

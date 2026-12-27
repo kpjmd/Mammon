@@ -61,3 +61,8 @@ private_key*
 # Morpho vault guard latch (runtime state, never commit)
 data/morpho_vault_guard.json
 data/morpho_vault_guard.tmp
+
+# Moonwell exit watcher state and the shared wallet send lock (runtime, never commit)
+data/moonwell_exit_watcher.json
+data/moonwell_exit_watcher.tmp
+data/wallet_send.lock
