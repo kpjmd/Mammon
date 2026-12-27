@@ -14,6 +14,11 @@ from src.utils.networks import validate_network, get_supported_networks
 # ProtocolActionExecutor. "Morpho" = the allowlisted MetaMorpho vault.
 EXECUTABLE_PROTOCOLS = frozenset({"Aave V3", "Moonwell", "Morpho"})
 
+# Base blocks run about 10% full: 0.001 gwei is the median tip and 0.01 beats
+# nine in ten. 0.1 beat that even while Moonwell was being drained (2026-08-27).
+DEFAULT_PRIORITY_FEE_GWEI = Decimal("0.01")
+DEFAULT_EXIT_PRIORITY_FEE_GWEI = Decimal("0.1")
+
 
 class Settings(BaseSettings):
     """MAMMON configuration settings.
@@ -260,7 +265,17 @@ class Settings(BaseSettings):
     )
     max_priority_fee_gwei: Decimal = Field(
         default=Decimal("2"),
-        description="Maximum priority fee in gwei for EIP-1559 transactions",
+        description="Ceiling on both priority fees below, in gwei",
+        ge=0,
+    )
+    priority_fee_gwei: Decimal = Field(
+        default=DEFAULT_PRIORITY_FEE_GWEI,
+        description="Priority fee for deposits and rebalances, in gwei",
+        ge=0,
+    )
+    exit_priority_fee_gwei: Decimal = Field(
+        default=DEFAULT_EXIT_PRIORITY_FEE_GWEI,
+        description="Priority fee for emergency withdrawals, in gwei",
         ge=0,
     )
     gas_buffer_simple: float = Field(

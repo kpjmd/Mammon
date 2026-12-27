@@ -204,25 +204,18 @@ The profitability calculator considers ALL rebalancing costs:
 
 ### 1. Gas Costs (Blockchain Fees)
 
-Typical rebalance requires 4 transactions:
-1. **Withdraw** from source protocol (~50,000 gas)
-2. **Approve** token for destination (~50,000 gas)
-3. **Swap** (if different token) (~120,000 gas)
-4. **Deposit** into destination protocol (~80,000 gas)
+A lending move is three transactions; a swap would add a fourth. The gate uses the dearest venue's gas, measured on a
+Base fork on 2026-12-27 (`ProfitabilityCalculator.DEFAULT_GAS_ESTIMATES`):
 
-**Total Gas**: ~180,000 - 300,000 gas depending on path
+| Step | Gas used by the gate | Measured |
+|---|---|---|
+| Withdraw | 400,000 | Aave 169k, Morpho vault 396k |
+| Approve | 60,000 | 56k |
+| Deposit | 430,000 | Aave 194k, Morpho vault 428k |
 
-**Cost Calculation**:
-```python
-gas_price = 0.05 gwei (Base network)
-eth_price = $3,500
-gas_used = 250,000
-
-gas_cost_eth = 250,000 × 0.05 / 1e9 = 0.0000125 ETH
-gas_cost_usd = 0.0000125 × $3,500 = $0.04
-
-Typical Base gas cost: $0.04 - $0.15 per rebalance
-```
+The price is the base fee (about 0.005 gwei) plus the tip we really bid, `PRIORITY_FEE_GWEI` (0.01). At $2,500 per ETH
+that makes a move about $0.03. The tip used to be a fixed 1 gwei that the gate did not count, so moves cost over $1 more
+than it believed.
 
 **Note**: MAMMON uses `GasEstimator` for real-time estimates.
 

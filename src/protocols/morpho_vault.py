@@ -41,6 +41,7 @@ from src.utils.web3_provider import get_web3
 from .base import BaseProtocol, HeldVenueState, ProtocolPool
 from .morpho_vault_guard import VaultGuardError as VaultGuardError  # re-export
 from .morpho_vault_guard import GuardStateUnreadable, VaultGuardStore
+from .realized_yield import read_realized_apy
 
 logger = get_logger(__name__)
 
@@ -378,6 +379,17 @@ def read_vault_state(w3: Web3, spec: VaultSpec, snapshot: VaultSnapshot) -> Vaul
     return state
 
 
+def read_vault_realized_apy(w3: Web3, spec: VaultSpec) -> Optional[Decimal]:
+    """72h realized APY from the share price: net of fees and of any bad debt."""
+    vault = w3.eth.contract(address=Web3.to_checksum_address(spec.address), abi=METAMORPHO_ABI)
+
+    def share_price(block: int) -> int:
+        price = vault.functions.convertToAssets(SHARE_PRICE_SAMPLE_SHARES)
+        return int(price.call(block_identifier=block))
+
+    return read_realized_apy(w3, share_price, spec.label)
+
+
 def read_vault_liquidity(w3: Web3, spec: VaultSpec) -> VaultState:
     """The vault's total assets and withdrawable liquidity, nothing else.
 
@@ -539,6 +551,7 @@ class MorphoVaultProtocol(BaseProtocol):
             raise
         self._guard_failures[spec.address] = None
         state = await asyncio.to_thread(read_vault_state, w3, spec, snapshot)
+        realized_apy = await asyncio.to_thread(read_vault_realized_apy, w3, spec)
         scale = Decimal(10**spec.asset_decimals)
         price = await self._usd_price(spec.token)
         return ProtocolPool(
@@ -557,6 +570,7 @@ class MorphoVaultProtocol(BaseProtocol):
                 "liquidity": Decimal(state.liquidity) / scale,
                 "withdrawable_usd": Decimal(state.liquidity) / scale * price,
                 "utilization": state.utilization,
+                "realized_apy": realized_apy,
                 "share_price": snapshot.share_price,
                 "allocations": [
                     {

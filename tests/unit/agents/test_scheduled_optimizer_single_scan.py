@@ -29,6 +29,7 @@ def _opp(protocol, pool_id, apy="5"):
         apy=Decimal(apy),
         tvl=Decimal("1000000"),
         tokens=["USDC"],
+        metadata={"realized_apy": Decimal(apy), "utilization": Decimal("0.5")},
     )
 
 

@@ -186,14 +186,15 @@ Do this only after the post-2026-10-24 soak ends, and not during it.
    still not a trade target.
 3. Optional dry check: `scripts/morpho_vault_exit.py` (no `--live`) reads the
    vault through the real wallet config without sending anything.
-4. Opt in by adding `Morpho` to the droplet `.env`:
+4. Opt in through the droplet `.env`. Leave Moonwell out: its USDC market has
+   been frozen since 2026-08-27.
    ```
-   SUPPORTED_PROTOCOLS=Aave V3,Moonwell,Morpho
+   SUPPORTED_PROTOCOLS=Aave V3,Morpho
    ```
    Then `sudo systemctl restart mammon.service`.
 5. Watch the next cycles. The vault becomes a target only when it beats the
-   current venue by `MIN_APY_IMPROVEMENT` and passes the profitability gate.
-   Today (Moonwell ~15%, vault ~4.4%) it won't trade.
+   current venue by `MIN_APY_IMPROVEMENT` and passes the profitability gate
+   (see [venue_ranking.md](venue_ranking.md)).
 
 To back out, remove `Morpho` from `SUPPORTED_PROTOCOLS` and restart. Any
 existing vault position stays tracked and verified; exit it with the script

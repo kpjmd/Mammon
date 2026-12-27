@@ -49,6 +49,7 @@ class GasEstimator:
         cache_ttl_seconds: int = 300,
         max_gas_price_gwei: Optional[int] = None,
         estimate_mode: GasEstimateMode = GasEstimateMode.DIRECT,
+        priority_fee_gwei: Optional[Decimal] = None,
     ) -> None:
         """Initialize gas estimator.
 
@@ -58,6 +59,8 @@ class GasEstimator:
             cache_ttl_seconds: Cache time-to-live (default: 300s)
             max_gas_price_gwei: Maximum acceptable gas price in gwei (None = no limit)
             estimate_mode: Estimation mode (simulation or direct)
+            priority_fee_gwei: The tip our wallet really bids. None falls back to
+                the node's suggestion, which can be far below what we pay.
         """
         self.network = network
         self.w3 = get_web3(network)
@@ -65,6 +68,7 @@ class GasEstimator:
         self.cache_ttl = cache_ttl_seconds
         self.max_gas_price_gwei = max_gas_price_gwei
         self.estimate_mode = estimate_mode
+        self.priority_fee_gwei = priority_fee_gwei
 
         # Cache: {cache_key: (value, timestamp)}
         self._gas_price_cache: Optional[Tuple[int, float]] = None
@@ -120,12 +124,7 @@ class GasEstimator:
                 latest_block = self.w3.eth.get_block("latest")
                 base_fee = latest_block["baseFeePerGas"]
 
-                # Get suggested priority fee (or use default 1 gwei)
-                try:
-                    priority_fee = self.w3.eth.max_priority_fee
-                except:
-                    priority_fee = self.w3.to_wei(1, "gwei")
-
+                priority_fee = self._priority_fee_wei()
                 gas_price = base_fee + priority_fee
                 logger.debug(
                     f"EIP-1559 gas price: base={base_fee} + priority={priority_fee} "
@@ -166,9 +165,21 @@ class GasEstimator:
             else:
                 default_gwei = 50  # Ethereum mainnet pricing
 
-            default_gas_price = self.w3.to_wei(default_gwei, "gwei")
-            logger.warning(f"Using default gas price: {default_gwei} gwei for {self.network}")
+            default_gas_price = int(self.w3.to_wei(default_gwei, "gwei"))
+            if self.priority_fee_gwei is not None:
+                default_gas_price += self._priority_fee_wei()
+            logger.warning(f"Using default gas price: {default_gas_price} wei for {self.network}")
             return default_gas_price
+
+    def _priority_fee_wei(self) -> int:
+        """The tip we bid; the node's suggestion (or 1 gwei) if not configured."""
+        if self.priority_fee_gwei is not None:
+            return int(self.w3.to_wei(str(self.priority_fee_gwei), "gwei"))
+        try:
+            return int(self.w3.eth.max_priority_fee)
+        except Exception as e:
+            logger.warning(f"No priority fee suggestion ({type(e).__name__}); assuming 1 gwei")
+            return int(self.w3.to_wei(1, "gwei"))
 
     async def estimate_gas(
         self,

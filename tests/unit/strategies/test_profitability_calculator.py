@@ -228,10 +228,10 @@ class TestProfitabilityCalculator:
             requires_swap=False,
         )
 
-        # Should have withdraw + deposit gas, no swap or approve
+        # Every deposit needs an allowance, so the approval is a real cost
         assert result.costs.gas_withdraw > 0
         assert result.costs.gas_deposit > 0
-        assert result.costs.gas_approve == 0
+        assert result.costs.gas_approve > 0
         assert result.costs.gas_swap == 0
         assert result.costs.slippage_cost == 0
 

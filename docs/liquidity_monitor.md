@@ -35,8 +35,8 @@ between cycles.
 - `DRY_RUN_MODE`, a paused wallet and the wallet's gas-price cap.
 - Every withdrawal is simulated first, and success means the venue's own event shows it paid our wallet.
 
-The profit gates and the daily rebalance cap do not apply. An exit costs about $0.40-0.50 at the main loop's 1 gwei
-priority fee.
+The profit gates and the daily rebalance cap do not apply. An exit bids `EXIT_PRIORITY_FEE_GWEI` (0.1 gwei, ten times
+a routine send) and costs about $0.03 from Aave or $0.07 from the Morpho vault.
 
 ## Together with the Moonwell exit watcher
 

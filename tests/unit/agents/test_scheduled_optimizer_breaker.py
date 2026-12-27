@@ -99,7 +99,7 @@ class TestRecoveryDeployable:
     async def test_recovery_allows_low_apy_within_gas_ceiling(self, tmp_path):
         opt = _optimizer(tmp_path)
         analysis = MagicMock()
-        analysis.total_cost = Decimal("0.50")  # within $1 ceiling
+        analysis.costs.total_cost = Decimal("0.50")  # within $1 ceiling
         opt.profitability_calc.calculate_profitability = AsyncMock(return_value=analysis)
 
         rec = RebalanceRecommendation(
@@ -116,7 +116,7 @@ class TestRecoveryDeployable:
     async def test_recovery_rejects_when_gas_exceeds_ceiling(self, tmp_path):
         opt = _optimizer(tmp_path)
         analysis = MagicMock()
-        analysis.total_cost = Decimal("5.00")  # over $1 ceiling
+        analysis.costs.total_cost = Decimal("5.00")  # over $1 ceiling
         opt.profitability_calc.calculate_profitability = AsyncMock(return_value=analysis)
 
         rec = RebalanceRecommendation(

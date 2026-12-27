@@ -14,6 +14,7 @@ from enum import Enum
 
 from src.blockchain.gas_estimator import GasEstimator
 from src.blockchain.slippage_calculator import SlippageCalculator
+from src.utils.config import DEFAULT_PRIORITY_FEE_GWEI
 from src.utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -101,13 +102,17 @@ class ProfitabilityCalculator:
         slippage_calculator: Slippage calculator for swap costs
     """
 
-    # Default gas estimates for different operations (in gas units)
+    # Gas units per operation, for the most expensive venue we trade. Measured on
+    # a Base fork, 2026-12-27: Aave withdraw 169k / deposit 194k, Gauntlet vault
+    # 396k / 428k, approval 56k. Moonwell deposits have used up to 331k.
     DEFAULT_GAS_ESTIMATES = {
-        TransactionType.WITHDRAW: 150_000,  # Lending withdrawal
-        TransactionType.APPROVE: 50_000,  # ERC20 approval
+        TransactionType.WITHDRAW: 400_000,  # Lending withdrawal
+        TransactionType.APPROVE: 60_000,  # ERC20 approval
         TransactionType.SWAP: 200_000,  # DEX swap
-        TransactionType.DEPOSIT: 150_000,  # Lending deposit
+        TransactionType.DEPOSIT: 430_000,  # Lending deposit
     }
+    # Used when the gas price cannot be read: Base's usual fee plus our tip.
+    FALLBACK_GAS_PRICE_GWEI = Decimal("0.005") + DEFAULT_PRIORITY_FEE_GWEI
 
     def __init__(
         self,
@@ -290,14 +295,14 @@ class ProfitabilityCalculator:
         # Gas costs for each operation
         gas_withdraw = await self._estimate_gas_cost(TransactionType.WITHDRAW)
         gas_deposit = await self._estimate_gas_cost(TransactionType.DEPOSIT)
+        # Vault deposits approve the exact amount each time, so always count one.
+        gas_approve = await self._estimate_gas_cost(TransactionType.APPROVE)
 
         # Swap-related costs (only if swap needed)
         if requires_swap:
-            gas_approve = await self._estimate_gas_cost(TransactionType.APPROVE)
             gas_swap = await self._estimate_gas_cost(TransactionType.SWAP)
             slippage_cost = self._calculate_slippage_cost(swap_amount_usd)
         else:
-            gas_approve = Decimal("0")
             gas_swap = Decimal("0")
             slippage_cost = Decimal("0")
 
@@ -364,9 +369,7 @@ class ProfitabilityCalculator:
                     f"Using conservative fallback."
                 )
 
-        # Fallback: Conservative estimate for Base L2
-        # Base typically runs at 0.001-0.01 gwei; use 0.01 gwei as conservative fallback
-        gas_price_gwei = Decimal("0.01")  # Base L2 pricing (was 10 gwei for Ethereum)
+        gas_price_gwei = self.FALLBACK_GAS_PRICE_GWEI
         eth_price_usd = Decimal("2500")
         gas_cost_eth = (Decimal(gas_limit) * gas_price_gwei) / Decimal(10**9)
         gas_cost_usd = gas_cost_eth * eth_price_usd

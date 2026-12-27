@@ -1,5 +1,6 @@
 """WalletManager's live send path: priority fee setting, fee cap and send lock."""
 
+from contextlib import nullcontext
 from decimal import Decimal
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,7 +18,7 @@ REDEEM = Web3().eth.contract(address=MARKET, abi=MOONWELL_MTOKEN_ABI).encode_abi
 GWEI = 10**9
 
 
-async def _send(base_fee=5_000_000, **config):
+async def _send(base_fee=5_000_000, urgent=False, **config):
     wm = WalletManager({
         "use_local_wallet": True, "network": "base-mainnet", "dry_run_mode": False,
         "max_transaction_value_usd": "110", "daily_spending_limit_usd": "2500", **config,
@@ -36,16 +37,38 @@ async def _send(base_fee=5_000_000, **config):
     ), patch("src.blockchain.transactions.TransactionBuilder") as builder:
         builder.return_value.simulate_transaction = simulate
         try:
-            await wm.send_transaction(to=MARKET, data=REDEEM, value=Decimal("0"))
+            with wm.urgent_fees() if urgent else nullcontext():
+                await wm.send_transaction(to=MARKET, data=REDEEM, value=Decimal("0"))
         finally:
             sent = wm.wallet_provider.send_transaction.call_args
     return sent.args[0]
 
 
-async def test_priority_fee_defaults_to_one_gwei():
+async def test_priority_fee_default_is_a_hundredth_of_a_gwei():
     tx = await _send()
-    assert tx["maxPriorityFeePerGas"] == GWEI
-    assert tx["maxFeePerGas"] == GWEI + 2 * 5_000_000
+    assert tx["maxPriorityFeePerGas"] == GWEI // 100
+    assert tx["maxFeePerGas"] == GWEI // 100 + 2 * 5_000_000
+
+
+async def test_urgent_sends_use_the_exit_fee_and_only_inside_the_block():
+    tx = await _send(urgent=True, priority_fee_gwei="0.01", exit_priority_fee_gwei="0.2")
+    assert tx["maxPriorityFeePerGas"] == GWEI // 5
+    tx = await _send(priority_fee_gwei="0.01", exit_priority_fee_gwei="0.2")
+    assert tx["maxPriorityFeePerGas"] == GWEI // 100
+
+
+async def test_urgent_never_bids_below_the_normal_fee():
+    tx = await _send(urgent=True, priority_fee_gwei="0.3", exit_priority_fee_gwei="0.1")
+    assert tx["maxPriorityFeePerGas"] == GWEI * 3 // 10
+
+
+async def test_urgent_ends_when_the_send_fails():
+    wm = WalletManager({"use_local_wallet": True, "network": "base-mainnet"})
+    with pytest.raises(RuntimeError):
+        with wm.urgent_fees():
+            assert wm.current_priority_fee_gwei() == Decimal("0.1")
+            raise RuntimeError("boom")
+    assert wm.current_priority_fee_gwei() == Decimal("0.01")
 
 
 async def test_priority_fee_from_config_reaches_the_transaction():

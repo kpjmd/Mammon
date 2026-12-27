@@ -34,7 +34,7 @@ rows (`moonwell_exit`).
 | | |
 |---|---|
 | Destination | our own wallet only (`redeem` / `redeemUnderlying`) |
-| Fees | 0.05 gwei priority, refuses to send above 0.5 gwei. The wallet default of 1 gwei costs about $0.40 per redeem |
+| Fees | 0.05 gwei priority, refuses to send above 0.5 gwei. The watcher sets its own fees; the optimizer's `PRIORITY_FEE_GWEI` does not apply |
 | Total gas | stops at 0.0006 ETH, persisted in `data/moonwell_exit_watcher.json` |
 | Concurrent sends | serialized with the optimizer by `data/wallet_send.lock` |
 
