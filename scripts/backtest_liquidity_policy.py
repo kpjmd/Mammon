@@ -302,7 +302,7 @@ FIELDS = {AAVE: "aave", MOONWELL: "moonwell", MORPHO: "vault"}
 POSITION = Decimal("110.8")
 REALIZED_WINDOW = 72 * HOUR
 FALSE_EXIT_WINDOW = 30 * DAY  # an exit was right if the venue ran dry this soon
-ETH_USD = Decimal(2500)  # above the real price, so gas is overstated
+ETH_USD = Decimal(1600)  # about the price in late December 2026
 BASE_FEE_GWEI = Decimal("0.005")
 # (withdraw, approve + deposit) gas. Aave and the vault measured on a Base fork;
 # Moonwell's deposit from our own receipts, its withdrawal assumed equal.
@@ -525,9 +525,14 @@ class ExitReview:
     """Was an exit right, and what did it cost?"""
 
     event: Event
-    ran_dry: bool  # the venue could not have paid us in full soon after
+    lowest_cash: Decimal  # the least the venue could pay out in the next 30 days
     idle_hours: float
     missed_yield: Decimal
+
+    @property
+    def ran_dry(self) -> bool:
+        """The venue could not have paid us in full: the exit was needed."""
+        return self.lowest_cash < self.event.amount
 
     @property
     def cost(self) -> Decimal:
@@ -547,15 +552,14 @@ def review_exits(history: History, outcome: Outcome, end: int) -> List[ExitRevie
         back = outcome.events[i + 1] if i + 1 < len(outcome.events) else None
         until = back.ts if back else end
         later = history.between(event.ts, min(event.ts + FALSE_EXIT_WINDOW, end))
-        ran_dry = any(
-            (history.liquidity(row, event.source).withdrawable_usd or 0) < event.amount
-            for row in later
+        lowest = min(
+            history.liquidity(row, event.source).withdrawable_usd or Decimal(0) for row in later
         )
         idle = history.between(event.ts, until + 1)
         field = FIELDS[event.source]
         growth = Decimal(idle[-1][field]["index"]) / idle[0][field]["index"] - 1
         missed = event.amount * growth + (back.cost if back else 0)
-        reviews.append(ExitReview(event, ran_dry, (until - event.ts) / HOUR, missed))
+        reviews.append(ExitReview(event, lowest, (until - event.ts) / HOUR, missed))
     return reviews
 
 
@@ -585,6 +589,7 @@ def _print_events(history: History, outcome: Outcome, end: int) -> None:
         if event.kind == "exit":
             review = reviews[event.ts]
             line += f" [{event.reason}] {'JUSTIFIED' if review.ran_dry else 'FALSE'}: "
+            line += f"venue's 30-day low ${review.lowest_cash:,.0f}, "
             line += f"idle {review.idle_hours:.1f}h, total cost ${review.cost:.3f}"
         print(line)
 

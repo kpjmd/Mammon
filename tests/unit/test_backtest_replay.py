@@ -116,7 +116,7 @@ async def test_false_exit_is_reported_with_gas_and_missed_yield():
     assert leave.ts == START + HOUR + 2 * STEP  # the second reading at 96%
     assert back.ts == START + DAY  # above the 92% entry line until then
     (review,) = review_exits(history, outcome, end)
-    assert not review.ran_dry
+    assert not review.ran_dry and review.lowest_cash == 4_000_000
     assert review.idle_hours == pytest.approx(22.8, abs=0.1)
     idle_yield = 110.8 * 0.04 * review.idle_hours / 24 / 365
     assert float(review.cost - leave.cost - back.cost) == pytest.approx(idle_yield, rel=0.02)
