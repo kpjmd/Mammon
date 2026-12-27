@@ -10,11 +10,16 @@ truth for the wallet(s) that hold positions:
      read on-chain; any positive balance with no matching active DB row is
      flagged UNRECORDED -- the exact failure mode a lagged reconcile can leave.
 
+Both sections also show how much the venue could pay out right now. A recorded
+position fails when that is below its value, or cannot be read: a balance that
+matches the chain is no comfort if the market has no cash to redeem it.
+
 Read-only: never signs, never needs WALLET_SEED. It forces USE_LOCAL_WALLET=false
 so settings load without a local seed -- no wallet is ever constructed; the
 wallet address to check comes from the DB rows (or --wallet).
 
-Exit code 0 if all recorded rows match and nothing is unrecorded, else 1.
+Exit code 0 if all recorded rows match, are fully withdrawable, and nothing is
+unrecorded, else 1.
 
 Usage:
     poetry run python scripts/verify_positions.py
@@ -40,11 +45,17 @@ sys.path.insert(0, str(project_root))
 import asyncio
 import argparse
 from decimal import Decimal
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 from src.agents.yield_scanner import YieldScannerAgent
 from src.data.oracles import create_price_oracle
 from src.data.position_tracker import PositionTracker
+from src.protocols.base import ProtocolPool
+from src.strategies.liquidity_policy import (
+    VenueLiquidity,
+    Withdrawability,
+    classify_withdrawability,
+)
 from src.utils.config import get_settings
 from src.utils.logger import get_logger
 
@@ -105,6 +116,31 @@ async def _onchain_value(proto, pool_id: str, token: str, wallet: str, oracle):
     return balance, balance * price
 
 
+async def _enumerate_pools(protos: Dict[str, Any]) -> Dict[str, List[ProtocolPool]]:
+    """List each protocol's pools once; a failed protocol maps to no pools."""
+    pools: Dict[str, List[ProtocolPool]] = {}
+    for name, proto in protos.items():
+        try:
+            pools[name] = await proto.get_pools()
+        except Exception as e:
+            print(f"   !  {name}: pool enumeration failed: {e}")
+            pools[name] = []
+    return pools
+
+
+def _pool_liquidity(pools: List[ProtocolPool], pool_id: str) -> VenueLiquidity:
+    """Liquidity published for a pool; unknown if the pool was not listed."""
+    for pool in pools:
+        if pool.pool_id == pool_id:
+            return VenueLiquidity.from_metadata(pool.metadata)
+    return VenueLiquidity()
+
+
+def _format_withdrawable(liquidity: VenueLiquidity) -> str:
+    amount = liquidity.withdrawable_usd
+    return "withdrawable=unknown" if amount is None else f"withdrawable=${amount:,.2f}"
+
+
 def _within(a: Decimal, b: Decimal, tol_pct: Decimal, tol_usd: Decimal) -> bool:
     """True if a and b agree within either tolerance."""
     diff = abs(a - b)
@@ -148,6 +184,7 @@ async def verify(
         return 0
 
     ok = True
+    pools_by_protocol = await _enumerate_pools(protos)
 
     # 1. RECORDED -> CHAIN
     print("1) Recorded positions vs on-chain")
@@ -169,13 +206,20 @@ async def verify(
             continue
         db_val = Decimal(str(pos.value_usd or 0))
         match = _within(db_val, val, tol_pct, tol_usd) and amt > 0
-        mark = "✓" if match else "✗"
-        if not match:
+        liquidity = _pool_liquidity(pools_by_protocol[pos.protocol], pos.pool_id)
+        exitable = classify_withdrawability(liquidity, val)
+        mark = "✓" if match and exitable is Withdrawability.FULL else "✗"
+        if mark == "✗":
             ok = False
         print(
             f"   {mark}  {pos.protocol} {pos.pool_id} [{pos.token}] "
-            f"DB=${db_val:.2f} chain=${val:.2f} (amt {amt:.6f})"
+            f"DB=${db_val:.2f} chain=${val:.2f} (amt {amt:.6f}) "
+            f"{_format_withdrawable(liquidity)}"
         )
+        if exitable is Withdrawability.SHORT:
+            print("      ⚠ NOT FULLY WITHDRAWABLE: the venue cannot pay this position out now")
+        elif exitable is Withdrawability.UNKNOWN:
+            print("      ⚠ LIQUIDITY UNKNOWN: could not read what the venue can pay out")
 
     # 2. CHAIN -> RECORDED (detect unrecorded on-chain positions)
     print()
@@ -185,12 +229,7 @@ async def verify(
     found_unrecorded = False
     for wallet in wallets:
         for name, proto in protos.items():
-            try:
-                pools = await proto.get_pools()
-            except Exception as e:
-                print(f"   !  {name}: pool enumeration failed: {e}")
-                continue
-            for pool in pools:
+            for pool in pools_by_protocol[name]:
                 token = pool.tokens[0] if pool.tokens else "USDC"
                 try:
                     amt, val = await _onchain_value(
@@ -206,14 +245,16 @@ async def verify(
                 ok = False
                 print(
                     f"   ⚠ UNRECORDED  {name} {pool.pool_id} [{token}] "
-                    f"chain=${val:.2f} (amt {amt:.6f}) wallet={wallet}"
+                    f"chain=${val:.2f} (amt {amt:.6f}) "
+                    f"{_format_withdrawable(VenueLiquidity.from_metadata(pool.metadata))} "
+                    f"wallet={wallet}"
                 )
     if not found_unrecorded:
         print("   none — every on-chain position is recorded")
 
     print()
     print("=" * 70)
-    print("RESULT:", "✅ VERIFIED" if ok else "❌ MISMATCH — see rows above")
+    print("RESULT:", "✅ VERIFIED" if ok else "❌ FAILED — see rows above")
     print("=" * 70)
     tracker.close()
     return 0 if ok else 1

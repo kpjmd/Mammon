@@ -10,10 +10,11 @@ Phase 3 Sprint 3: Orchestrates the complete optimization flow:
 3. Generate recommendations with audit logging
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Collection, Dict, List, Optional, Set, Tuple
 from decimal import Decimal
-from src.agents.yield_scanner import YieldScannerAgent, YieldOpportunity
+from src.agents.yield_scanner import YieldScannerAgent, YieldOpportunity, split_enterable
 from src.strategies.base_strategy import BaseStrategy, RebalanceRecommendation
+from src.strategies.liquidity_policy import LiquidityPolicy
 from src.security.audit import AuditLogger, AuditEventType, AuditSeverity
 from src.utils.logger import get_logger
 
@@ -57,6 +58,7 @@ class OptimizerAgent:
         self.audit_logger = AuditLogger()
         self.dry_run_mode = config.get("dry_run_mode", True)
         self.target_token = config.get("target_token", "USDC")
+        self.liquidity_policy = LiquidityPolicy.from_config(config)
 
         logger.info(
             f"OptimizerAgent initialized with strategy: {strategy.name}"
@@ -132,7 +134,13 @@ class OptimizerAgent:
 
         # Step 2: Convert YieldOpportunity objects to Dict[protocol, apy]
         logger.info("🔍 OPTIMIZER STEP 3: Building yields dictionary...")
-        available_yields = self._build_yields_dictionary(opportunities)
+        # Any position may end up merged into one venue, so size the liquidity
+        # gate on the whole portfolio.
+        available_yields, blocked_targets = self._gated_yields(
+            opportunities,
+            position_usd=sum(current_positions.values(), Decimal("0")),
+            held=current_positions,
+        )
         logger.info(
             f"✅ OPTIMIZER STEP 3: Built yields dictionary with {len(available_yields)} protocols"
         )
@@ -149,6 +157,7 @@ class OptimizerAgent:
             recommendations = await self.strategy.analyze_opportunities(
                 current_positions=current_positions,
                 available_yields=available_yields,
+                blocked_targets=blocked_targets,
             )
             logger.info(f"✅ OPTIMIZER STEP 4: Strategy generated {len(recommendations)} recommendations")
         except Exception as e:
@@ -235,7 +244,7 @@ class OptimizerAgent:
             return {}
 
         # Step 2: Convert to yields dictionary
-        available_yields = self._build_yields_dictionary(opportunities)
+        available_yields, _ = self._gated_yields(opportunities, position_usd=total_capital)
 
         # Step 3: Call strategy to calculate optimal allocation
         try:
@@ -281,6 +290,39 @@ class OptimizerAgent:
         logger.info(f"✅ Allocation complete: {len(allocation)} protocols")
         return allocation
 
+    def _gated_yields(
+        self,
+        opportunities: List[YieldOpportunity],
+        position_usd: Decimal,
+        held: Collection[str] = (),
+    ) -> Tuple[Dict[str, Decimal], Set[str]]:
+        """Yields the strategy may rank, after the liquidity entry gate.
+
+        Venues we could not safely enter are dropped, except held ones: their
+        APY is still the baseline an alternative has to beat. Those are named
+        in the second value so the strategy never moves more money into them.
+
+        Args:
+            opportunities: Scan results.
+            position_usd: Position size the target must be able to pay back.
+            held: Protocols we currently have a position in.
+
+        Returns:
+            (protocol -> APY, held protocols that must not be a target)
+        """
+        enterable, blocked = split_enterable(
+            self._for_target_token(opportunities), self.liquidity_policy, position_usd
+        )
+        yields = self._build_yields_dictionary(enterable)
+        held_blocked = self._build_yields_dictionary(
+            [opp for opp in blocked if opp.protocol in held and opp.protocol not in yields]
+        )
+        return {**yields, **held_blocked}, set(held_blocked)
+
+    def _for_target_token(self, opportunities: List[YieldOpportunity]) -> List[YieldOpportunity]:
+        token = self.target_token.upper()
+        return [opp for opp in opportunities if token in [t.upper() for t in opp.tokens]]
+
     def _build_yields_dictionary(
         self,
         opportunities: List[YieldOpportunity],
@@ -302,11 +344,7 @@ class OptimizerAgent:
         logger.info(f"🔍 DEBUG: _build_yields_dictionary() called with {len(opportunities)} opportunities")
         yields_dict: Dict[str, Decimal] = {}
 
-        target_opportunities = [
-            opp
-            for opp in opportunities
-            if self.target_token.upper() in [t.upper() for t in opp.tokens]
-        ]
+        target_opportunities = self._for_target_token(opportunities)
         logger.info(
             f"🔍 DEBUG: {len(target_opportunities)}/{len(opportunities)} opportunities "
             f"match target token '{self.target_token}'"

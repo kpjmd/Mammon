@@ -66,3 +66,7 @@ data/morpho_vault_guard.tmp
 data/moonwell_exit_watcher.json
 data/moonwell_exit_watcher.tmp
 data/wallet_send.lock
+
+# Held-position liquidity alert dedupe (runtime state, never commit)
+data/liquidity_alerts.json
+data/liquidity_alerts.tmp

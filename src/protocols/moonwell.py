@@ -333,9 +333,17 @@ class MoonwellProtocol(BaseProtocol):
 
                     tvl_usd = tvl_tokens * token_price_usd
 
-                    # Calculate utilization
+                    # Utilization exceeds 1 once borrows outgrow what suppliers are
+                    # owed (a drained market). Borrows against no net supply have no
+                    # meaningful ratio: None = unknown, which blocks deposits.
                     total_supply = cash + total_borrows - total_reserves
-                    utilization = Decimal(total_borrows) / Decimal(total_supply) if total_supply > 0 else Decimal(0)
+                    utilization: Optional[Decimal]
+                    if total_supply > 0:
+                        utilization = Decimal(total_borrows) / Decimal(total_supply)
+                    else:
+                        utilization = None if total_borrows > 0 else Decimal(0)
+                    # Redeems are paid from the market's cash and nothing else.
+                    withdrawable_usd = Decimal(cash) / Decimal(10**decimals) * token_price_usd
 
                     # Create pool
                     pool = ProtocolPool(
@@ -349,6 +357,7 @@ class MoonwellProtocol(BaseProtocol):
                             "underlying_address": underlying_address,
                             "borrow_apy": borrow_apy,
                             "utilization": utilization,
+                            "withdrawable_usd": withdrawable_usd,
                             "supply_rate_per_timestamp": supply_rate,
                             "borrow_rate_per_timestamp": borrow_rate,
                             "cash": cash,

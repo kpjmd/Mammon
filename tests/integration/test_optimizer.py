@@ -57,7 +57,7 @@ def create_mock_opportunities() -> List[YieldOpportunity]:
             apy=Decimal("5.5"),
             tvl=Decimal("125_000_000"),
             tokens=["USDC"],
-            metadata={"utilization": 0.7},
+            metadata={"utilization": 0.7, "withdrawable_usd": Decimal("20_000_000")},
         ),
         YieldOpportunity(
             protocol="Morpho",
@@ -66,7 +66,7 @@ def create_mock_opportunities() -> List[YieldOpportunity]:
             apy=Decimal("7.2"),
             tvl=Decimal("45_000_000"),
             tokens=["USDC"],
-            metadata={"utilization": 0.65},
+            metadata={"utilization": 0.65, "withdrawable_usd": Decimal("20_000_000")},
         ),
         YieldOpportunity(
             protocol="Moonwell",
@@ -75,7 +75,7 @@ def create_mock_opportunities() -> List[YieldOpportunity]:
             apy=Decimal("6.0"),
             tvl=Decimal("32_000_000"),
             tokens=["USDC"],
-            metadata={"utilization": 0.72},
+            metadata={"utilization": 0.72, "withdrawable_usd": Decimal("20_000_000")},
         ),
         YieldOpportunity(
             protocol="Aerodrome",

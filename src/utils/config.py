@@ -415,6 +415,46 @@ class Settings(BaseSettings):
         le=Decimal("0.5"),
     )
 
+    # Liquidity gates (src/strategies/liquidity_policy.py). A venue must pass the
+    # enter_* rules to receive a deposit; exit_* rules judge venues we hold.
+    liquidity_enter_max_utilization: Decimal = Field(
+        default=Decimal("0.92"),
+        description="Deposit only below this utilization (fraction)",
+        gt=Decimal("0"),
+        le=Decimal("1"),
+    )
+    liquidity_enter_min_withdrawable_usd: Decimal = Field(
+        default=Decimal("5000000"),
+        description="Deposit only if the venue can pay out at least this much (USD)",
+        ge=0,
+    )
+    liquidity_enter_position_multiple: Decimal = Field(
+        default=Decimal("1000"),
+        description="...and at least this many times our position",
+        ge=0,
+    )
+    liquidity_exit_min_withdrawable_usd: Decimal = Field(
+        default=Decimal("1000000"),
+        description="Exit verdict when the venue can pay out less than this (USD)",
+        ge=0,
+    )
+    liquidity_exit_position_multiple: Decimal = Field(
+        default=Decimal("100"),
+        description="...or less than this many times our position",
+        ge=0,
+    )
+    liquidity_exit_utilization: Decimal = Field(
+        default=Decimal("0.95"),
+        description="Exit verdict at or above this utilization on consecutive checks",
+        gt=Decimal("0"),
+        le=Decimal("1"),
+    )
+    liquidity_exit_consecutive_checks: int = Field(
+        default=2,
+        description="Consecutive high-utilization checks needed for an exit verdict",
+        ge=1,
+    )
+
     # Aerodrome BitQuery Integration (Phase 4 Sprint 4)
     aerodrome_use_bitquery: bool = Field(
         default=True,

@@ -9,7 +9,7 @@ Risk Framework:
 - Decision Gates: CRITICAL blocks execution, HIGH requires elevated approval
 """
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from decimal import Decimal
 from enum import Enum
 from src.utils.logger import get_logger
@@ -120,6 +120,9 @@ class RiskAssessorAgent:
     HIGH_UTILIZATION_THRESHOLD = Decimal("0.9")  # 90%+
     CRITICAL_UTILIZATION_THRESHOLD = Decimal("0.95")  # 95%+
 
+    # Lowest score that _score_to_level() maps to CRITICAL
+    CRITICAL_SCORE = Decimal("76")
+
     def __init__(
         self,
         config: Dict[str, Any],
@@ -198,22 +201,7 @@ class RiskAssessorAgent:
 
         # Factor 3: Utilization risk (0-30 points of risk)
         if utilization is not None:
-            if utilization >= self.CRITICAL_UTILIZATION_THRESHOLD:
-                # Critical utilization: 30 points risk
-                util_risk = Decimal("30")
-                factors["utilization_risk_level"] = "CRITICAL"
-            elif utilization >= self.HIGH_UTILIZATION_THRESHOLD:
-                # High utilization: 15-30 points risk (linear scale)
-                util_ratio = (utilization - self.HIGH_UTILIZATION_THRESHOLD) / (
-                    self.CRITICAL_UTILIZATION_THRESHOLD - self.HIGH_UTILIZATION_THRESHOLD
-                )
-                util_risk = Decimal("15") + (util_ratio * Decimal("15"))
-                factors["utilization_risk_level"] = "HIGH"
-            else:
-                # Normal utilization: 0-15 points risk
-                util_risk = utilization * Decimal("15")
-                factors["utilization_risk_level"] = "NORMAL"
-
+            util_risk, factors["utilization_risk_level"] = self._utilization_risk(utilization)
             risk_score += util_risk
             factors["utilization_rate"] = float(utilization)
             factors["utilization_risk_contribution"] = float(util_risk)
@@ -264,25 +252,47 @@ class RiskAssessorAgent:
             detailed_analysis=detailed_analysis,
         )
 
+    def _utilization_risk(self, utilization: Decimal) -> Tuple[Decimal, str]:
+        """Risk points (0-30) and level name for a pool utilization rate."""
+        if utilization >= self.CRITICAL_UTILIZATION_THRESHOLD:
+            return Decimal("30"), "CRITICAL"
+        if utilization >= self.HIGH_UTILIZATION_THRESHOLD:
+            # 15-30 points (linear scale)
+            util_ratio = (utilization - self.HIGH_UTILIZATION_THRESHOLD) / (
+                self.CRITICAL_UTILIZATION_THRESHOLD - self.HIGH_UTILIZATION_THRESHOLD
+            )
+            return Decimal("15") + (util_ratio * Decimal("15")), "HIGH"
+        return utilization * Decimal("15"), "NORMAL"
+
     async def assess_rebalance_risk(
         self,
-        from_protocol: str,
+        from_protocol: Optional[str],
         to_protocol: str,
         amount: Decimal,
         requires_swap: bool = False,
+        target_utilization: Optional[Decimal] = None,
+        target_withdrawable_usd: Optional[Decimal] = None,
     ) -> RiskAssessment:
         """Assess the risk of a rebalancing operation.
 
+        A target that could not pay the amount back out (critical utilization,
+        or less withdrawable than we would deposit) is CRITICAL whatever its
+        other factors score: no protocol pedigree offsets a frozen market.
+        Unknown liquidity (None) adds no points here; the liquidity entry gate
+        has already refused such targets.
+
         Args:
-            from_protocol: Current protocol name
+            from_protocol: Current protocol name (None = deploying idle capital)
             to_protocol: Target protocol name
             amount: Amount to rebalance in USD
             requires_swap: Whether token swap is required
+            target_utilization: Target pool utilization (0-1+), if known
+            target_withdrawable_usd: Cash the target could pay out now, if known
 
         Returns:
             Risk assessment for the rebalance operation
         """
-        factors = {}
+        factors: Dict[str, Any] = {}
         risk_score = Decimal("0")
 
         # Factor 1: Target protocol safety (0-40 points of risk)
@@ -328,7 +338,7 @@ class RiskAssessorAgent:
 
         # Factor 4: Protocol transition risk (0-10 points)
         # Moving from safer to riskier protocol adds risk
-        source_safety = self.PROTOCOL_SAFETY_SCORES.get(from_protocol, 70)
+        source_safety = self.PROTOCOL_SAFETY_SCORES.get(from_protocol or "", 70)
         factors["source_protocol_safety"] = source_safety
 
         if target_safety < source_safety:
@@ -343,6 +353,22 @@ class RiskAssessorAgent:
 
         risk_score += transition_risk
         factors["transition_risk_contribution"] = float(transition_risk)
+
+        # Factor 5: Target liquidity (0-30 points; frozen forces CRITICAL)
+        frozen = False
+        if target_utilization is not None:
+            util_risk, util_level = self._utilization_risk(target_utilization)
+            risk_score += util_risk
+            frozen = util_level == "CRITICAL"
+            factors["target_utilization"] = float(target_utilization)
+            factors["utilization_risk_level"] = util_level
+            factors["utilization_risk_contribution"] = float(util_risk)
+        if target_withdrawable_usd is not None:
+            frozen = frozen or target_withdrawable_usd < amount
+            factors["target_withdrawable_usd"] = float(target_withdrawable_usd)
+        if frozen:
+            risk_score = max(risk_score, self.CRITICAL_SCORE)
+        factors["target_frozen"] = frozen
 
         # Determine risk level
         risk_level = self._score_to_level(risk_score)
@@ -623,7 +649,7 @@ class RiskAssessorAgent:
 
     def _generate_rebalance_recommendation(
         self,
-        from_protocol: str,
+        from_protocol: Optional[str],
         to_protocol: str,
         amount: Decimal,
         risk_level: RiskLevel,
@@ -728,7 +754,7 @@ class RiskAssessorAgent:
 
     def _generate_rebalance_analysis(
         self,
-        from_protocol: str,
+        from_protocol: Optional[str],
         to_protocol: str,
         amount: Decimal,
         risk_level: RiskLevel,
@@ -757,8 +783,16 @@ class RiskAssessorAgent:
             f"({factors.get('swap_risk_contribution', 0):.1f} points)",
             f"  Transition: {factors.get('transition_risk_level', 'N/A')} "
             f"({factors.get('transition_risk_contribution', 0):.1f} points)",
-            "=" * 60,
         ]
+        if "target_utilization" in factors:
+            lines.append(
+                f"  Target Utilization: {factors['target_utilization'] * 100:.1f}% "
+                f"({factors['utilization_risk_level']}, "
+                f"{factors['utilization_risk_contribution']:.1f} points)"
+            )
+        if "target_withdrawable_usd" in factors:
+            lines.append(f"  Target Withdrawable: ${factors['target_withdrawable_usd']:,.0f}")
+        lines.append("=" * 60)
         return "\n".join(lines)
 
     def _generate_concentration_analysis(
